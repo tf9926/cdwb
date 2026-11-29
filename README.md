@@ -2,7 +2,7 @@
 
 PyTorch and Triton implementation of selective token-graph backpropagation for long-context LLM post-training. CDWB keeps the forward pass dense, then restricts backward activation storage and gradient flow to ~20% of tokens per layer using attention-mass nested causal cones and sparse-KV Triton kernels.
 
-On a single H100 (80 GB), Qwen3-8B LoRA fine-tuning on 240 real SWE-bench gold patches runs its training loop 1.36x faster than dense training with full activation checkpointing (9.08 min vs. 12.37 min, using epoch-0 cached masks; 1.21x with fresh per-epoch masks) and uses 7.9% less peak GPU memory (21.26 vs. 23.09 GiB), with 0.6692 vs. 0.6681 held-out patch NLL (single seed).
+On a single H100 (80 GB), across 3 paired seeds (`42, 43, 44`), Qwen3-8B LoRA fine-tuning on 240 real SWE-bench gold patches runs its training loop 1.47x faster than dense training with full activation checkpointing (8.44 vs. 12.41 min; 1.52x with `expandable_segments:True`), and 1.27x faster with 2.83x less peak VRAM than optimal 50%-checkpointed dense (10.73 min, 59.94 GiB vs. 21.21 GiB), while recovering 80.3% of the dense context-path Patch NLL gain over prefix stop-gradient (0.6698 vs. 0.6688 dense, 0.6735 stop-grad).
 
 > Summary and per-arm JSON artifacts from the H100/H200/A100 runs are tracked under [`results/modal_verified/`](results/modal_verified/) (per-rollout payloads are omitted from the 80-rollout MATH summary to keep repository size compact). From a clean clone, run `python scripts/verify_readme_tables.py` (CPU-only, ~3s) to recompute the reported metrics and check provenance signatures and eval-ID ordering.
 
@@ -65,6 +65,29 @@ Key takeaways (single training seed `42`, 95% conservative CIs over `n = 100` PR
 3. **Uncheckpointed dense memory wall:** `dense_nockpt` peaked at 97.18 GiB (4.57x CDWB's 21.26 GiB), which does not fit on an 80 GB H100/A100. Its 508.2s runtime was measured on H200 and is not directly wall-clock comparable to H100 runs.
 4. **Equal-wall 3-epoch `random_u`:** Running `random_u` for 3 epochs (559.6s on H100) overfit to 0.7067 Patch NLL / 0.7142 Edit NLL (`cdwb_nested_cached − random_u_3ep = -0.0375 [-0.0431, -0.0319]`, wins 96/100). The 2-epoch `random_u` arm (362.6s, 0.6731 Patch NLL) remains a fast cheap baseline.
 
+#### 3-Seed Pinned-H100 Replication, Context-Path Audit & Partial-Layer Checkpointing
+
+All 5 core arms were replicated across 3 training seeds (`42, 43, 44`; fixed `--data-seed 42`, identical SHA-256 initial weights per seed, identical 100-PR eval set, all 15 runs strictly on `NVIDIA H100 80GB HBM3`), alongside a direct-path-only `prefix_stopgrad_u_ckpt` baseline (`U = S` strictly, `rho = 4.91%`, zero backbone selection pass) and optimal early-layer partial activation checkpointing for dense (`dense_partial_ckpt_50` and `dense_partial_ckpt_33`):
+
+| Arm (3 seeds on pinned `H100!`, mean ± sd) | Patch NLL ↓ | Edit-Line NLL ↓ | Patch Acc ↑ | Edit-Line Acc ↑ | Loop Wall (min) | Peak VRAM (GiB) | Context-Path Recovery |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `dense_full_ckpt` (36/36 ckpt) | **0.6688 ± 0.0008** | **0.6707 ± 0.0013** | **82.92%** | 82.89% | 12.41 | 23.06 | 100% |
+| `dense_partial_ckpt_50` *(18/36 ckpt, seed 42)* | 0.6682 | 0.6709 | 82.92% | 82.83% | 10.73 | 59.94 | — |
+| `dense_partial_ckpt_33` *(12/36 ckpt, seed 42)* | OOM (step 12) | — | — | — | — | 72.53 (OOM) | — |
+| `cdwb_nested_cached_u_ckpt` (`rho = 0.20`) | 0.6698 ± 0.0006 | 0.6738 ± 0.0011 | 82.88% | **82.92%** | **8.44** (1.47x / 1.27x*) | 21.21 | **80.3%** |
+| `tokendrop_global_u_ckpt` (`rho = 0.20`) | 0.6730 ± 0.0008 | 0.6771 ± 0.0013 | 82.77% | 82.81% | 9.53 | 21.20 | 12.4% |
+| `random_u_u_ckpt` (`rho = 0.20`) | 0.6728 ± 0.0003 | 0.6761 ± 0.0019 | 82.75% | 82.82% | 6.06 | 21.20 | 15.1% |
+| `prefix_stopgrad_u_ckpt` (`U = S`, `rho = 4.91%`) | 0.6735 ± 0.0004 | 0.6758 ± 0.0014 | 82.67% | 82.87% | 5.35 | 20.73 | 0% (ref) |
+
+*\*1.47x vs. `dense_full_ckpt` across all 3 seeds (1.52x on seeds 43–44 with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, 8.13 min mean); 1.27x faster and 2.83x less peak VRAM than `dense_partial_ckpt_50` (10.73 min, 59.94 GiB).*
+
+3-seed PR-averaged paired 95% conservative CIs (`n = 100` independent PRs, each averaged across seeds `42, 43, 44`):
+- `cdwb_nested_cached − dense_full_ckpt`: Patch NLL `+0.0009 [-0.0001, +0.0019]` (per-seed `+0.0012, +0.0009, +0.0008`), Edit-Line NLL `+0.0030 [+0.0002, +0.0060]`, Patch Acc `-0.044 pp [-0.114, +0.026]`, Edit-Line Acc `+0.03 pp`.
+- `cdwb_nested_cached − tokendrop_global`: Patch NLL `-0.0032 [-0.0047, -0.0017]` (wins 68/100; 3/3 seeds), Edit-Line NLL `-0.0033 [-0.0058, -0.0008]` (60/100), Patch Acc `+0.113 pp [+0.017, +0.209]`.
+- `cdwb_nested_cached − random_u`: Patch NLL `-0.0031 [-0.0047, -0.0014]` (wins 69/100; 3/3 seeds), Edit-Line NLL `-0.0023 [-0.0046, -0.0001]` (58/100), Patch Acc `+0.134 pp [+0.029, +0.240]`.
+- `dense_full_ckpt − prefix_stopgrad`: Patch NLL `-0.0047 [-0.0064, -0.0030]` (wins 69/100), Edit-Line NLL `-0.0051 [-0.0090, -0.0014]` (67/100), Patch Acc `+0.250 pp [+0.149, +0.351]`.
+- `cdwb_nested_cached − prefix_stopgrad`: Patch NLL `-0.0038 [-0.0053, -0.0022]` (wins 76/100; **80.3%** context-path recovery), Patch Acc `+0.206 pp [+0.103, +0.309]`. By contrast, `tokendrop_global − prefix_stopgrad` (`-0.0006 [-0.0013, +0.0001]`, 12.4%) and `random_u − prefix_stopgrad` (`-0.0007 [-0.0015, +0.0000]`, 15.1%) are not statistically distinguishable from detaching 100% of the prefix on Patch NLL and do not improve Edit-Line NLL (`+0.0013` and `+0.0002`).
+
 ---
 
 ### 2. Systems Scaling (`4K -> 32K`) & Scoring-Pass Harvest (`Qwen/Qwen3-8B`, BF16, H100 80GB)
@@ -114,14 +137,14 @@ Fused 1-hop anchor harvesting during a scoring pass (`harvest_during_scoring_pas
 ## What the Results Support vs. Limitations & Next Steps
 
 **Supported by current runs:**
-- On H100 80GB (`seed=42`), `cdwb_nested_cached_u_ckpt` cuts 8B LoRA SWE-bench SFT training-loop time by 26.6% vs. `dense_full_ckpt` (741.9s -> 544.5s, 1.36x) and peak GPU memory by 7.9% vs. `dense_full_ckpt` (23.09 -> 21.26 GiB) and 4.57x vs. `dense_nockpt` (97.18 GiB), while matching dense Patch NLL (`+0.0012 [-0.0002, +0.0025]`) and Patch Acc (`-0.040 pp [-0.149, +0.070]`, Edit-Line NLL `+0.0033 [+0.0001, +0.0067]`).
-- Under the same top-down nested allocator and U-checkpointing runtime, attention mass beats residual-update norm (`cdwb_nested_u_ckpt − resnorm_nested_u_ckpt = -0.0046 [-0.0065, -0.0026]` Patch NLL, 70/100; `cdwb_nested_cached_u_ckpt − resnorm_nested_u_ckpt = -0.0045 [-0.0064, -0.0026]`, 69/100) and beats 3-epoch `random_u_3ep_u_ckpt` (`-0.0375 [-0.0431, -0.0319]`, 96/100).
+- Across 3 paired seeds (`42, 43, 44`) on pinned H100 80GB, `cdwb_nested_cached_u_ckpt` cuts 8B LoRA SWE-bench SFT training-loop time by 32.0% vs. `dense_full_ckpt` (12.41 -> 8.44 min, 1.47x; 1.52x on seeds 43–44 with `expandable_segments:True`) and runs 1.27x faster with 2.83x less peak VRAM than optimal 50%-checkpointed dense (`dense_partial_ckpt_50`: 10.73 min, 59.94 GiB vs. 21.21 GiB; `dense_partial_ckpt_33` OOMs at step 12, 72.53 GiB).
+- Detaching the unsupervised repository prefix (`prefix_stopgrad_u_ckpt`, `U = S`) loses `-0.0047 [-0.0064, -0.0030]` Patch NLL and `0.250 pp` Patch Acc vs. dense. `cdwb_nested_cached_u_ckpt` recovers 80.3% of that context-path gain (`-0.0038 [-0.0053, -0.0022]`, 76/100 wins) and beats both `tokendrop_global` (`-0.0032`, 68/100, `+0.113 pp` Patch Acc) and `random_u` (`-0.0031`, 69/100, `+0.134 pp` Patch Acc) on 3/3 seeds, whereas `tokendrop_global` (12.4%) and `random_u` (15.1%) do not significantly outperform prefix stop-gradient.
 - In synthetic 16K–32K microbenchmarks (`Qwen/Qwen3-8B`, BF16, H100), U-checkpointing + sparse-KV Triton backward achieves 2.28x–2.96x median step speedups and 2.46–6.36 GiB lower peak VRAM than full gradient checkpointing (where `dense_nockpt` OOMs near 78 GiB).
 
 **Limitations & next steps:**
-- **Single training seed & partial checkpointing:** SWE-bench SFT runs above use a single training seed (`42`) and compare against full activation checkpointing; next runs will vary `--seed` while holding `--data-seed` fixed, add partial-layer activation checkpointing for dense on 80 GB, and compare against the official TokenDrop implementation.
+- **Longer real trajectories & official TokenDrop runtime:** End-to-end SWE-bench runs above cap context at 12K tokens and use our local residual-norm proxy; next runs will target 24K–64K multi-turn SWE agent trajectories (where partial-checkpointed dense breaks 80 GB) and benchmark against the official TokenDrop implementation.
 - **Execution-based SWE-bench `% Resolved`:** Current held-out metrics are teacher-forced NLL and token accuracy; saved LoRA adapters (`--save-adapter`) still need patch generation and containerized `pytest` evaluation.
-- **End-to-end fused RLVR:** Wiring `harvest_during_scoring_pass` into `build_nested_causal_cone` and the timed learner update (removing the remaining 118.9s standalone backbone pass) and running multi-epoch GRPO (an experimental GRPO harness is included in `scripts/run_grpo_pilot.py`).
+- **End-to-end fused RLVR:** Wiring `harvest_during_scoring_pass` into `build_nested_causal_cone` and the timed learner update (removing the remaining ~115s standalone backbone pass) and pairing with a fast rollout engine (vLLM/SGLang) for multi-epoch GRPO (an experimental GRPO harness is included in `scripts/run_grpo_pilot.py`).
 
 ---
 

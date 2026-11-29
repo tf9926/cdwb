@@ -49,6 +49,7 @@ image = (
             "MPLCONFIGDIR": "/tmp/mpl",
             "TOKENIZERS_PARALLELISM": "false",
             "PYTHONUNBUFFERED": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         }
     )
     .add_local_dir(
@@ -232,6 +233,8 @@ def _execute_stage(
     measure_scoring_fusion: bool,
     modes: str,
     fast_decode: bool,
+    seed: int = 42,
+    data_seed: int = 42,
 ) -> dict[str, Any]:
     os.chdir(REMOTE_REPO)
     install_rc = _run_cmd(
@@ -376,7 +379,8 @@ def _execute_stage(
 
     elif stage in ("swebench-sft-pre-eval", "swebench-sft-arm", "swebench-rft-pre-eval", "swebench-rft-arm"):
         outputs_vol.reload()
-        base_sub = f"swebench_rft_{gpu_tag}_{model.replace('/', '_')}_{seq_len}_rho{rho:g}"
+        seed_suffix = "" if (int(seed) == 42 and int(data_seed) == 42) else f"_seed{int(seed)}"
+        base_sub = f"swebench_rft_{gpu_tag}_{model.replace('/', '_')}_{seq_len}_rho{rho:g}{seed_suffix}"
         rft_cmd = [
             sys.executable,
             "scripts/train_swebench_rft.py",
@@ -392,6 +396,10 @@ def _execute_stage(
             str(eval_size),
             "--epochs",
             str(ppo_epochs),
+            "--seed",
+            str(int(seed)),
+            "--data-seed",
+            str(int(data_seed)),
             "--kv-storage",
             "resident_fp8",
             "--log-every",
@@ -724,13 +732,15 @@ def run_h100(
     measure_scoring_fusion: bool,
     modes: str,
     fast_decode: bool,
+    seed: int = 42,
+    data_seed: int = 42,
 ) -> dict[str, Any]:
     return _execute_stage(
         stage, "h100", model, seq_len, rho, context_len, num_rollouts, num_steps, iters,
         measure_selection, model_kind, enable_thinking, max_new_tokens,
         dataset, group_size, eval_size, ppo_epochs,
         seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-        measure_scoring_fusion, modes, fast_decode,
+        measure_scoring_fusion, modes, fast_decode, seed, data_seed,
     )
 
 
@@ -769,13 +779,15 @@ def run_a100(
     measure_scoring_fusion: bool,
     modes: str,
     fast_decode: bool,
+    seed: int = 42,
+    data_seed: int = 42,
 ) -> dict[str, Any]:
     return _execute_stage(
         stage, "a100", model, seq_len, rho, context_len, num_rollouts, num_steps, iters,
         measure_selection, model_kind, enable_thinking, max_new_tokens,
         dataset, group_size, eval_size, ppo_epochs,
         seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-        measure_scoring_fusion, modes, fast_decode,
+        measure_scoring_fusion, modes, fast_decode, seed, data_seed,
     )
 
 
@@ -814,13 +826,15 @@ def run_l4(
     measure_scoring_fusion: bool,
     modes: str,
     fast_decode: bool,
+    seed: int = 42,
+    data_seed: int = 42,
 ) -> dict[str, Any]:
     return _execute_stage(
         stage, "l4", model, seq_len, rho, context_len, num_rollouts, num_steps, iters,
         measure_selection, model_kind, enable_thinking, max_new_tokens,
         dataset, group_size, eval_size, ppo_epochs,
         seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-        measure_scoring_fusion, modes, fast_decode,
+        measure_scoring_fusion, modes, fast_decode, seed, data_seed,
     )
 
 
@@ -853,6 +867,8 @@ def main(
     measure_scoring_fusion: bool = False,
     modes: str = "",
     fast_decode: bool = False,
+    seed: int = 42,
+    data_seed: int = 42,
 ) -> None:
     gpu_norm = gpu.lower().strip()
     if gpu_norm == "h100":
@@ -891,7 +907,7 @@ def main(
             measure_selection, model_kind, enable_thinking, max_new_tokens,
             dataset, group_size, eval_size, ppo_epochs,
             seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-            measure_scoring_fusion, "", fast_decode,
+            measure_scoring_fusion, "", fast_decode, seed, data_seed,
         )
         _save_artifacts(pre_res)
         pre_rc = int(pre_res.get("returncode", 1))
@@ -907,7 +923,7 @@ def main(
                     measure_selection, model_kind, enable_thinking, max_new_tokens,
                     dataset, group_size, eval_size, ppo_epochs,
                     seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-                    measure_scoring_fusion, arm, fast_decode,
+                    measure_scoring_fusion, arm, fast_decode, seed, data_seed,
                 ),
             )
             for arm in arm_list
@@ -1006,7 +1022,7 @@ def main(
         measure_selection, model_kind, enable_thinking, max_new_tokens,
         dataset, group_size, eval_size, ppo_epochs,
         seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
-        measure_scoring_fusion, modes, fast_decode,
+        measure_scoring_fusion, modes, fast_decode, seed, data_seed,
     )
     _save_artifacts(res)
     rc = int(res.get("returncode", 1))

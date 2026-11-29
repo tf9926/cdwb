@@ -292,3 +292,53 @@ def test_pre_eval_reuse_and_all_four_arms_end_to_end_schema(
 
     # Exactly 1 post_eval call per arm (pre_eval was skipped for all 4 arms).
     assert eval_calls == 4
+
+
+def test_prefix_stopgrad_and_partial_ckpt_parity(tmp_path: Path) -> None:
+    """Verify prefix_stopgrad_u_ckpt isolates U = S with zero backbone selection,
+    and dense_partial_ckpt_50 / dense_partial_ckpt_33 match dense_full_ckpt exactly."""
+    common = [
+        "--tiny-debug",
+        "--tiny-arch", "qwen3",
+        "--num-train", "4",
+        "--num-eval", "4",
+        "--max-seq-len", "256",
+        "--min-seq-len", "32",
+        "--max-patch-frac", "0.35",
+        "--epochs", "1",
+        "--grad-accum", "2",
+        "--target-ratio", "0.45",
+        "--packed-backend", "ref",
+        "--log-every", "0",
+        "--seed", "11",
+    ]
+    pre_dir = tmp_path / "pre"
+    assert rft.main(common + ["--pre-eval-only", "--output-dir", str(pre_dir)]) == 0
+    pre_path = pre_dir / "pre_eval.json"
+
+    docs: dict[str, dict[str, Any]] = {}
+    for arm in ("dense_full_ckpt", "dense_partial_ckpt_50", "dense_partial_ckpt_33", "prefix_stopgrad_u_ckpt"):
+        arm_dir = tmp_path / arm
+        rc = rft.main(common + ["--arm", arm, "--pre-eval-json", str(pre_path), "--output-dir", str(arm_dir)])
+        assert rc == 0
+        docs[arm] = json.loads((arm_dir / f"swebench_rft_arm_{arm}.json").read_text(encoding="utf-8"))
+
+    # Partial checkpointing must match full checkpointing to numerical precision while
+    # checkpointing strictly fewer than all decoder layers.
+    ref_nll = docs["dense_full_ckpt"]["post_eval"]["mean_patch_nll"]
+    for p_arm in ("dense_partial_ckpt_50", "dense_partial_ckpt_33"):
+        d = docs[p_arm]
+        assert d["complete"] is True
+        assert d["mean_active_ratio"] == 1.0
+        assert d["config"]["ckpt_layers"] < d["config"]["num_layers"]
+        assert d["config"]["ckpt_layers"] >= 1
+        assert abs(d["post_eval"]["mean_patch_nll"] - ref_nll) < 1e-5
+
+    # Prefix stop-gradient uses strictly U = S (active ratio == loss fraction, zero backbone selection, zero leak).
+    sg = docs["prefix_stopgrad_u_ckpt"]
+    assert sg["complete"] is True
+    assert sg["max_inactive_hidden_grad"] == 0.0
+    assert sg["train_stats"]["select_backbone_sec"] == 0.0
+    assert abs(sg["mean_active_ratio"] - sg["train_stats"]["mean_loss_frac"]) < 1e-4
+    assert sg["first_step_moved_frac"] >= 0.5
+

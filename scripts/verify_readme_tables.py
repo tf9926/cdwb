@@ -217,6 +217,90 @@ def verify_swebench_sft() -> None:
             f"Patch Acc {100*pa_ci.estimate:+.3f}pp [{100*pa_ci.lo:+.3f}, {100*pa_ci.hi:+.3f}]"
         )
 
+    # Partial-layer checkpointing dense baselines (seed=42, pinned H100!)
+    p50 = _load_json("swebench_rft_h100_qwen3_8b/swebench_rft_arm_dense_partial_ckpt_50.json")
+    p33 = _load_json("swebench_rft_h100_qwen3_8b/swebench_rft_arm_dense_partial_ckpt_33.json")
+    assert p50["complete"] is True and p50["environment"]["gpu_name"] == "NVIDIA H100 80GB HBM3"
+    assert p50["initial_signature"] == ref_sig and p50["eval_instance_ids"] == ref_ids
+    assert [r["instance_id"] for r in p50["post_eval"]["records"]] == ref_ids
+    assert p33["complete"] is False and p33["oom"] is True and p33["environment"]["gpu_name"] == "NVIDIA H100 80GB HBM3"
+    print(
+        f"\nPartial-layer checkpointing dense baselines (seed=42, pinned H100 80GB):\n"
+        f"- `dense_partial_ckpt_50` (18/36 ckpt, expandable_segments=True): Patch NLL={p50['post_eval']['mean_patch_nll']:.4f}, "
+        f"Edit NLL={p50['post_eval']['mean_edit_line_nll']:.4f}, wall={p50['train_stats']['total_train_wall_sec']/60.0:.2f} min "
+        f"({p50['train_stats']['total_train_wall_sec']:.1f}s), peak={p50['train_stats']['peak_cuda_mb']/1024.0:.2f} GiB\n"
+        f"- `dense_partial_ckpt_33` (12/36 ckpt): OOM at step {p33['oom_info']['oom_step']} "
+        f"(seq_len={p33['oom_info']['oom_seq_len']}, peak={p33['oom_info']['peak_cuda_mb']/1024.0:.2f} GiB)"
+    )
+
+    # 3-seed pinned-H100 replication & context-path audit (seeds 42, 43, 44; fixed data_seed=42)
+    arms_3s = [
+        "dense_full_ckpt",
+        "cdwb_nested_cached_u_ckpt",
+        "tokendrop_global_u_ckpt",
+        "random_u_u_ckpt",
+        "prefix_stopgrad_u_ckpt",
+    ]
+    seeds = (42, 43, 44)
+    sdata: dict[int, dict[str, dict[str, Any]]] = {s: {} for s in seeds}
+    for s in seeds:
+        sub = "swebench_rft_h100_qwen3_8b" if s == 42 else f"swebench_rft_h100_qwen3_8b/seed{s}"
+        for a in arms_3s:
+            d = _load_json(f"{sub}/swebench_rft_arm_{a}.json")
+            assert d["complete"] is True, f"seed {s} {a} incomplete"
+            assert d["environment"]["gpu_name"] == "NVIDIA H100 80GB HBM3", f"seed {s} {a} wrong GPU"
+            assert d["eval_instance_ids"] == ref_ids, f"seed {s} {a} eval_ids mismatch"
+            assert [r["instance_id"] for r in d["post_eval"]["records"]] == ref_ids
+            if a != "dense_full_ckpt":
+                assert d["max_inactive_hidden_grad"] == 0.0
+            sdata[s][a] = d
+        sig_s = sdata[s]["dense_full_ckpt"]["initial_signature"]
+        for a in arms_3s:
+            assert sdata[s][a]["initial_signature"] == sig_s, f"seed {s} {a} initial_signature mismatch"
+
+    print("\n3-seed pinned-H100 replication (seeds 42, 43, 44; fixed data_seed=42; 15/15 H100 80GB):")
+    print("| Arm | Patch NLL (mean +/- sd) | Edit NLL (mean +/- sd) | Patch Acc | Edit Acc | Wall (min) | Peak GiB |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    for a in arms_3s:
+        pn = [sdata[s][a]["post_eval"]["mean_patch_nll"] for s in seeds]
+        en = [sdata[s][a]["post_eval"]["mean_edit_line_nll"] for s in seeds]
+        pa = [100.0 * sdata[s][a]["post_eval"]["mean_patch_tok_acc"] for s in seeds]
+        ea = [100.0 * sdata[s][a]["post_eval"]["mean_edit_line_tok_acc"] for s in seeds]
+        wl = [sdata[s][a]["train_stats"]["total_train_wall_sec"] / 60.0 for s in seeds]
+        vr = [sdata[s][a]["train_stats"]["peak_cuda_mb"] / 1024.0 for s in seeds]
+        print(
+            f"| `{a}` | {np.mean(pn):.4f} +/- {np.std(pn, ddof=1):.4f} | "
+            f"{np.mean(en):.4f} +/- {np.std(en, ddof=1):.4f} | {np.mean(pa):.2f}% | "
+            f"{np.mean(ea):.2f}% | {np.mean(wl):.2f} | {np.mean(vr):.2f} |"
+        )
+
+    def _pr_avg(arm: str, metric: str) -> list[float]:
+        return [float(np.mean([sdata[s][arm]["post_eval"]["records"][i][metric] for s in seeds])) for i in range(100)]
+
+    print("3-seed PR-averaged paired 95% CIs (n=100 independent PRs):")
+    for a, b in (
+        ("cdwb_nested_cached_u_ckpt", "dense_full_ckpt"),
+        ("cdwb_nested_cached_u_ckpt", "tokendrop_global_u_ckpt"),
+        ("cdwb_nested_cached_u_ckpt", "random_u_u_ckpt"),
+        ("cdwb_nested_cached_u_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("dense_full_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("tokendrop_global_u_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("random_u_u_ckpt", "prefix_stopgrad_u_ckpt"),
+    ):
+        p_ci = paired_diff_ci(_pr_avg(a, "patch_nll"), _pr_avg(b, "patch_nll"), n_boot=5000, seed=42)
+        e_ci = paired_diff_ci(_pr_avg(a, "edit_line_nll"), _pr_avg(b, "edit_line_nll"), n_boot=5000, seed=42)
+        pa_ci = paired_diff_ci(_pr_avg(a, "patch_tok_acc"), _pr_avg(b, "patch_tok_acc"), n_boot=5000, seed=42)
+        pw = sum(1 for x, y in zip(_pr_avg(a, "patch_nll"), _pr_avg(b, "patch_nll")) if x < y)
+        print(
+            f"- `{a} - {b}`: Patch NLL {p_ci.estimate:+.4f} [{p_ci.lo:+.4f}, {p_ci.hi:+.4f}] (wins {pw}/100) | "
+            f"Edit NLL {e_ci.estimate:+.4f} [{e_ci.lo:+.4f}, {e_ci.hi:+.4f}] | "
+            f"Patch Acc {100*pa_ci.estimate:+.3f}pp [{100*pa_ci.lo:+.3f}, {100*pa_ci.hi:+.3f}]"
+        )
+    ctx_tot = float(np.mean([sdata[s]["dense_full_ckpt"]["post_eval"]["mean_patch_nll"] - sdata[s]["prefix_stopgrad_u_ckpt"]["post_eval"]["mean_patch_nll"] for s in seeds]))
+    for a in ("cdwb_nested_cached_u_ckpt", "tokendrop_global_u_ckpt", "random_u_u_ckpt"):
+        g = float(np.mean([sdata[s][a]["post_eval"]["mean_patch_nll"] - sdata[s]["prefix_stopgrad_u_ckpt"]["post_eval"]["mean_patch_nll"] for s in seeds]))
+        print(f"  context-path recovery `{a}`: {g:+.4f} / {ctx_tot:+.4f} ({100.0 * g / ctx_tot:.1f}%)")
+
 
 def verify_systems_and_fusion() -> None:
     # benchmark_kernels.py / sweep_scaling.py record bytes / 1e6; dividing by 1073.741824 gives GiB (bytes / 1024^3).

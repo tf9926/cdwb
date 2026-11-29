@@ -76,13 +76,25 @@ ARMS: tuple[str, ...] = (
 OPTIONAL_ARMS: tuple[str, ...] = (
     "cdwb_1hop_u_ckpt",
     "dense_nockpt",
+    "dense_partial_ckpt_50",
+    "dense_partial_ckpt_33",
+    "prefix_stopgrad_u_ckpt",
     "resnorm_nested_u_ckpt",
     "cdwb_nested_cached_u_ckpt",
     "random_u_3ep_u_ckpt",
 )
 ALL_ARMS: tuple[str, ...] = ARMS + OPTIONAL_ARMS
 DENSE_ARM = "dense_full_ckpt"
-DENSE_ARMS: tuple[str, ...] = ("dense_full_ckpt", "dense_nockpt")
+DENSE_ARMS: tuple[str, ...] = (
+    "dense_full_ckpt",
+    "dense_nockpt",
+    "dense_partial_ckpt_50",
+    "dense_partial_ckpt_33",
+)
+PARTIAL_CKPT_FRAC: dict[str, float] = {
+    "dense_partial_ckpt_50": 0.50,
+    "dense_partial_ckpt_33": 1.0 / 3.0,
+}
 PRE_EVAL_FILENAME = "pre_eval.json"
 
 
@@ -1105,11 +1117,28 @@ def train_one_arm(
     body, head = _get_body_and_head(model)
     num_layers = len(get_decoder_layers(model))
 
-    # Configure HF activation checkpointing strictly for `dense_full_ckpt` (disabled for `dense_nockpt` and sparse arms).
+    # Configure HF activation checkpointing for dense full/partial checkpointing arms
+    # (disabled for `dense_nockpt` and sparse U-checkpointing arms).
+    layers = get_decoder_layers(model)
     if hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
+    n_ckpt_layers = 0
     if arm == DENSE_ARM:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        n_ckpt_layers = num_layers
+    elif arm in PARTIAL_CKPT_FRAC:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        # Checkpoint the earliest k layers (0..k-1) so upper uncheckpointed layers (k..L-1)
+        # are already freed during backward before recomputation begins (lowest peak VRAM
+        # for a given layer-recompute fraction).
+        n_ckpt_layers = max(1, min(num_layers, int(round(PARTIAL_CKPT_FRAC[arm] * num_layers))))
+        for idx, layer in enumerate(layers):
+            layer.gradient_checkpointing = bool(idx < n_ckpt_layers)
+        actual_ckpt = sum(1 for layer in layers if bool(getattr(layer, "gradient_checkpointing", False)))
+        if actual_ckpt != n_ckpt_layers:
+            raise RuntimeError(
+                f"[{arm}] expected {n_ckpt_layers} checkpointed layers, got {actual_ckpt}"
+            )
 
     arm_epochs = 3 if arm == "random_u_3ep_u_ckpt" else int(args.epochs)
     optimizer = torch.optim.AdamW(
@@ -1264,6 +1293,13 @@ def train_one_arm(
                         )
                         select_alloc_sec_total += _sync_time(device) - t_sel0
                         active_ratios.append(float(shared_mask.float().mean().item()))
+                    elif arm == "prefix_stopgrad_u_ckpt":
+                        # Direct-path-only baseline: U = S strictly (all unsupervised prefix tokens
+                        # detached from backward; zero backbone selection pass).
+                        shared_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+                        shared_mask[pos_s] = True
+                        select_alloc_sec_total += _sync_time(device) - t_sel0
+                        active_ratios.append(float(shared_mask.float().mean().item()))
                     else:
                         raise ValueError(f"Unsupported arm: {arm!r}")
                     if cache_after_ep0 and epoch == 0:
@@ -1289,7 +1325,11 @@ def train_one_arm(
                             raise RuntimeError(f"Expected float32 loss, got {loss.dtype}")
                         (loss / float(micro_k)).backward()
                     except RuntimeError as exc:
-                        if "out of memory" in str(exc).lower() and arm == "dense_nockpt":
+                        if "out of memory" in str(exc).lower() and arm in (
+                            "dense_nockpt",
+                            "dense_partial_ckpt_50",
+                            "dense_partial_ckpt_33",
+                        ):
                             peak_oom_mb = (
                                 float(torch.cuda.max_memory_allocated(device)) / float(1024 ** 2)
                                 if device.type == "cuda"
@@ -1431,6 +1471,9 @@ def train_one_arm(
     config_arm = dict(config)
     config_arm["epochs"] = int(arm_epochs)
     config_arm["cache_masks_after_epoch_0"] = bool(cache_after_ep0)
+    if is_dense:
+        config_arm["ckpt_layers"] = int(n_ckpt_layers)
+        config_arm["num_layers"] = int(num_layers)
 
     if oom_info is not None:
         payload_oom: dict[str, Any] = {
