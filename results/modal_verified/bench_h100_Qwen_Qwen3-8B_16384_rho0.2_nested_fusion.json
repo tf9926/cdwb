@@ -1,0 +1,206 @@
+{
+  "environment": {
+    "device": "cuda",
+    "torch_version": "2.15.0+cu132",
+    "transformers_version": "5.24.1",
+    "triton_available": true,
+    "triton_version": "3.9.0",
+    "git_commit": null,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_total_gb": 85.03,
+    "gpu_cc": "9.0",
+    "hf_attn_implementation": "sdpa",
+    "model_config": {
+      "model_type": "qwen3",
+      "num_hidden_layers": 36,
+      "hidden_size": 4096,
+      "intermediate_size": 12288,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 8,
+      "vocab_size": 151936
+    }
+  },
+  "config": {
+    "device": "cuda",
+    "dtype": "bf16",
+    "seq_len": 16384,
+    "rho": 0.2,
+    "num_active": 3277,
+    "num_decision": 819,
+    "warmup": 1,
+    "iters": 5,
+    "backend": "auto",
+    "model": "Qwen/Qwen3-8B"
+  },
+  "results": [
+    {
+      "mode": "dense_full_ckpt",
+      "status": "ok",
+      "fwd_ms": 643.98,
+      "bwd_ms": 1993.95,
+      "step_ms": 2637.92,
+      "step_median_ms": 2630.74,
+      "step_std_ms": 18.28,
+      "fwd_ms_samples": [
+        652.24,
+        638.7,
+        647.81,
+        639.92,
+        641.22
+      ],
+      "bwd_ms_samples": [
+        2017.86,
+        1992.04,
+        1986.98,
+        1987.57,
+        1985.29
+      ],
+      "step_ms_samples": [
+        2670.1,
+        2630.74,
+        2634.79,
+        2627.49,
+        2626.51
+      ],
+      "saved_device_mb": 5739.172,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 35981.09
+    },
+    {
+      "mode": "cdwb_u_ckpt_resident",
+      "status": "ok",
+      "fwd_ms": 660.28,
+      "bwd_ms": 512.39,
+      "step_ms": 1172.67,
+      "step_median_ms": 1170.3,
+      "step_std_ms": 10.65,
+      "fwd_ms_samples": [
+        663.9,
+        656.41,
+        656.03,
+        663.99,
+        661.07
+      ],
+      "bwd_ms_samples": [
+        526.91,
+        509.27,
+        508.27,
+        508.28,
+        509.23
+      ],
+      "step_ms_samples": [
+        1190.81,
+        1165.68,
+        1164.3,
+        1172.27,
+        1170.3
+      ],
+      "saved_device_mb": 3477.814,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 33334.29
+    },
+    {
+      "mode": "cdwb_u_ckpt_stream",
+      "status": "ok",
+      "fwd_ms": 879.16,
+      "bwd_ms": 554.75,
+      "step_ms": 1433.92,
+      "step_median_ms": 1411.42,
+      "step_std_ms": 38.29,
+      "fwd_ms_samples": [
+        871.97,
+        874.13,
+        881.03,
+        883.21,
+        885.47
+      ],
+      "bwd_ms_samples": [
+        601.7,
+        525.51,
+        596.46,
+        528.21,
+        521.89
+      ],
+      "step_ms_samples": [
+        1473.68,
+        1399.65,
+        1477.49,
+        1411.42,
+        1407.36
+      ],
+      "saved_device_mb": 2481.262,
+      "saved_cpu_offload_mb": 1932.706,
+      "peak_cuda_mb": 33334.29
+    },
+    {
+      "mode": "cdwb_nested_u_ckpt_stream",
+      "status": "ok",
+      "fwd_ms": 958.18,
+      "bwd_ms": 578.39,
+      "step_ms": 1536.57,
+      "step_median_ms": 1483.75,
+      "step_std_ms": 91.1,
+      "fwd_ms_samples": [
+        1034.93,
+        941.84,
+        938.66,
+        939.1,
+        936.38
+      ],
+      "bwd_ms_samples": [
+        652.14,
+        535.06,
+        537.2,
+        544.65,
+        622.89
+      ],
+      "step_ms_samples": [
+        1687.06,
+        1476.9,
+        1475.85,
+        1483.75,
+        1559.27
+      ],
+      "saved_device_mb": 2428.736,
+      "saved_cpu_offload_mb": 1932.706,
+      "peak_cuda_mb": 33362.0
+    }
+  ],
+  "scoring_fusion_timing": {
+    "scoring_only": {
+      "mean": 1136.48,
+      "median": 1135.48,
+      "std": 5.01,
+      "samples": [
+        1129.7,
+        1142.61,
+        1134.59,
+        1135.48,
+        1140.0
+      ]
+    },
+    "scoring_plus_1hop": {
+      "mean": 1172.29,
+      "median": 1170.77,
+      "std": 3.18,
+      "samples": [
+        1170.41,
+        1169.56,
+        1173.31,
+        1177.39,
+        1170.77
+      ],
+      "harvest_mode": "streaming_zero_cache",
+      "backbone_forward_count": 1,
+      "qk_cache_bytes": 0,
+      "achieved_ratio": 0.2,
+      "backbone_plus_harvest_median_ms": 669.5,
+      "lm_head_median_ms": 498.13,
+      "selection_median_ms": 4.02
+    },
+    "incremental_1hop_mean_ms": 35.81,
+    "incremental_1hop_median_ms": 35.29,
+    "old_lp_max_abs_diff": 0.0,
+    "entropy_max_abs_diff": 0.0
+  }
+}

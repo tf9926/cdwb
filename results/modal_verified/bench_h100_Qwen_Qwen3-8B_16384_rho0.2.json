@@ -1,0 +1,273 @@
+{
+  "environment": {
+    "device": "cuda",
+    "torch_version": "2.15.0+cu132",
+    "transformers_version": "5.24.1",
+    "triton_available": true,
+    "triton_version": "3.9.0",
+    "git_commit": null,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_total_gb": 85.03,
+    "gpu_cc": "9.0",
+    "hf_attn_implementation": "sdpa",
+    "model_config": {
+      "model_type": "qwen3",
+      "num_hidden_layers": 36,
+      "hidden_size": 4096,
+      "intermediate_size": 12288,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 8,
+      "vocab_size": 151936
+    }
+  },
+  "config": {
+    "device": "cuda",
+    "dtype": "bf16",
+    "seq_len": 16384,
+    "rho": 0.2,
+    "num_active": 3277,
+    "num_decision": 819,
+    "warmup": 1,
+    "iters": 5,
+    "backend": "auto",
+    "model": "Qwen/Qwen3-8B"
+  },
+  "results": [
+    {
+      "mode": "dense_nockpt",
+      "status": "OOM",
+      "oom_phase": "uninstrumented_warmup",
+      "error": "CUDA out of memory. Tried to allocate 256.00 MiB. GPU 0 has a total capacity of 79.19 GiB of which 97.25 MiB is free. Process 1 has 79.09 GiB memory in use. Of the allocated memory 77.95 GiB is allocated by PyTorch, and 479.08 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "fwd_ms": null,
+      "bwd_ms": null,
+      "step_ms": null,
+      "step_median_ms": null,
+      "step_std_ms": null,
+      "saved_device_mb": null,
+      "saved_cpu_offload_mb": null,
+      "peak_cuda_mb": 84096.76
+    },
+    {
+      "mode": "dense_full_ckpt",
+      "status": "ok",
+      "fwd_ms": 627.27,
+      "bwd_ms": 1944.78,
+      "step_ms": 2572.05,
+      "step_median_ms": 2571.84,
+      "step_std_ms": 3.6,
+      "fwd_ms_samples": [
+        621.74,
+        629.73,
+        629.67,
+        630.0,
+        625.19
+      ],
+      "bwd_ms_samples": [
+        1950.11,
+        1942.04,
+        1944.71,
+        1945.83,
+        1941.22
+      ],
+      "step_ms_samples": [
+        2571.84,
+        2571.76,
+        2574.38,
+        2575.84,
+        2566.41
+      ],
+      "saved_device_mb": 5739.172,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 35981.09
+    },
+    {
+      "mode": "cdwb_exact",
+      "status": "ok",
+      "fwd_ms": 639.56,
+      "bwd_ms": 523.86,
+      "step_ms": 1163.42,
+      "step_median_ms": 1162.23,
+      "step_std_ms": 3.24,
+      "fwd_ms_samples": [
+        645.18,
+        636.62,
+        638.49,
+        638.02,
+        639.49
+      ],
+      "bwd_ms_samples": [
+        523.84,
+        524.11,
+        523.74,
+        523.98,
+        523.62
+      ],
+      "step_ms_samples": [
+        1169.02,
+        1160.73,
+        1162.23,
+        1162.0,
+        1163.11
+      ],
+      "saved_device_mb": 18695.16,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 37196.09
+    },
+    {
+      "mode": "cdwb_resident_fp8",
+      "status": "ok",
+      "fwd_ms": 654.05,
+      "bwd_ms": 536.17,
+      "step_ms": 1190.21,
+      "step_median_ms": 1189.36,
+      "step_std_ms": 3.41,
+      "fwd_ms_samples": [
+        659.99,
+        651.41,
+        653.24,
+        653.5,
+        652.08
+      ],
+      "bwd_ms_samples": [
+        536.17,
+        536.32,
+        536.11,
+        536.06,
+        536.17
+      ],
+      "step_ms_samples": [
+        1196.16,
+        1187.74,
+        1189.36,
+        1189.56,
+        1188.25
+      ],
+      "saved_device_mb": 17759.11,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 36261.64
+    },
+    {
+      "mode": "cdwb_stream_cpu",
+      "status": "ok",
+      "fwd_ms": 649.15,
+      "bwd_ms": 532.04,
+      "step_ms": 1181.19,
+      "step_median_ms": 1170.69,
+      "step_std_ms": 24.19,
+      "fwd_ms_samples": [
+        685.67,
+        640.8,
+        640.39,
+        639.97,
+        638.92
+      ],
+      "bwd_ms_samples": [
+        538.77,
+        530.08,
+        530.25,
+        530.72,
+        530.36
+      ],
+      "step_ms_samples": [
+        1224.45,
+        1170.89,
+        1170.64,
+        1170.69,
+        1169.29
+      ],
+      "saved_device_mb": 16762.559,
+      "saved_cpu_offload_mb": 1932.706,
+      "peak_cuda_mb": 35264.22
+    },
+    {
+      "mode": "cdwb_u_ckpt_resident",
+      "status": "ok",
+      "fwd_ms": 644.54,
+      "bwd_ms": 498.72,
+      "step_ms": 1143.26,
+      "step_median_ms": 1143.82,
+      "step_std_ms": 3.56,
+      "fwd_ms_samples": [
+        650.0,
+        645.27,
+        640.92,
+        641.52,
+        645.0
+      ],
+      "bwd_ms_samples": [
+        498.02,
+        498.55,
+        498.9,
+        498.14,
+        500.01
+      ],
+      "step_ms_samples": [
+        1148.02,
+        1143.82,
+        1139.82,
+        1139.66,
+        1145.01
+      ],
+      "saved_device_mb": 3477.788,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 33335.09
+    },
+    {
+      "mode": "cdwb_u_ckpt_stream",
+      "status": "ok",
+      "fwd_ms": 634.96,
+      "bwd_ms": 495.12,
+      "step_ms": 1130.09,
+      "step_median_ms": 1131.5,
+      "step_std_ms": 2.65,
+      "fwd_ms_samples": [
+        637.41,
+        633.11,
+        634.14,
+        638.48,
+        631.68
+      ],
+      "bwd_ms_samples": [
+        495.05,
+        494.73,
+        497.83,
+        493.03,
+        494.98
+      ],
+      "step_ms_samples": [
+        1132.45,
+        1127.84,
+        1131.98,
+        1131.5,
+        1126.66
+      ],
+      "saved_device_mb": 2481.236,
+      "saved_cpu_offload_mb": 1932.706,
+      "peak_cuda_mb": 33334.25
+    }
+  ],
+  "selection_timing": {
+    "1hop": {
+      "mean": 721.71,
+      "median": 722.01,
+      "std": 0.71,
+      "samples": [
+        722.01,
+        720.9,
+        722.22
+      ],
+      "achieved_ratio": 0.2
+    },
+    "2hop": {
+      "mean": 1441.45,
+      "median": 1441.35,
+      "std": 4.66,
+      "samples": [
+        1446.16,
+        1436.84,
+        1441.35
+      ],
+      "achieved_ratio": 0.2
+    }
+  }
+}

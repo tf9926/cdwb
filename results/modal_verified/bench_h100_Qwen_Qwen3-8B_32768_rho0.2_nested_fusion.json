@@ -1,0 +1,173 @@
+{
+  "environment": {
+    "device": "cuda",
+    "torch_version": "2.15.0+cu132",
+    "transformers_version": "5.24.1",
+    "triton_available": true,
+    "triton_version": "3.9.0",
+    "git_commit": null,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_total_gb": 85.03,
+    "gpu_cc": "9.0",
+    "hf_attn_implementation": "sdpa",
+    "model_config": {
+      "model_type": "qwen3",
+      "num_hidden_layers": 36,
+      "hidden_size": 4096,
+      "intermediate_size": 12288,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 8,
+      "vocab_size": 151936
+    }
+  },
+  "config": {
+    "device": "cuda",
+    "dtype": "bf16",
+    "seq_len": 32768,
+    "rho": 0.2,
+    "num_active": 6554,
+    "num_decision": 1638,
+    "warmup": 1,
+    "iters": 5,
+    "backend": "auto",
+    "model": "Qwen/Qwen3-8B"
+  },
+  "results": [
+    {
+      "mode": "dense_full_ckpt",
+      "status": "ok",
+      "fwd_ms": 1527.0,
+      "bwd_ms": 4942.92,
+      "step_ms": 6469.92,
+      "step_median_ms": 6455.28,
+      "step_std_ms": 29.59,
+      "fwd_ms_samples": [
+        1582.83,
+        1516.61,
+        1513.17,
+        1511.26,
+        1511.13
+      ],
+      "bwd_ms_samples": [
+        4937.59,
+        4955.36,
+        4942.11,
+        4942.63,
+        4936.92
+      ],
+      "step_ms_samples": [
+        6520.41,
+        6471.97,
+        6455.28,
+        6453.89,
+        6448.05
+      ],
+      "saved_device_mb": 11478.345,
+      "saved_cpu_offload_mb": 0.0,
+      "peak_cuda_mb": 40725.94
+    },
+    {
+      "mode": "cdwb_u_ckpt_stream",
+      "status": "ok",
+      "fwd_ms": 1529.73,
+      "bwd_ms": 1189.54,
+      "step_ms": 2719.27,
+      "step_median_ms": 2715.02,
+      "step_std_ms": 6.84,
+      "fwd_ms_samples": [
+        1539.69,
+        1526.83,
+        1528.42,
+        1526.65,
+        1527.06
+      ],
+      "bwd_ms_samples": [
+        1186.75,
+        1186.58,
+        1186.59,
+        1187.83,
+        1199.95
+      ],
+      "step_ms_samples": [
+        2726.44,
+        2713.4,
+        2715.02,
+        2714.48,
+        2727.02
+      ],
+      "saved_device_mb": 4962.525,
+      "saved_cpu_offload_mb": 3865.412,
+      "peak_cuda_mb": 33902.22
+    },
+    {
+      "mode": "cdwb_nested_u_ckpt_stream",
+      "status": "ok",
+      "fwd_ms": 1568.46,
+      "bwd_ms": 1273.91,
+      "step_ms": 2842.37,
+      "step_median_ms": 2835.0,
+      "step_std_ms": 12.36,
+      "fwd_ms_samples": [
+        1593.24,
+        1566.1,
+        1561.5,
+        1558.4,
+        1563.09
+      ],
+      "bwd_ms_samples": [
+        1264.75,
+        1268.9,
+        1271.73,
+        1273.73,
+        1290.42
+      ],
+      "step_ms_samples": [
+        2857.99,
+        2835.0,
+        2833.23,
+        2832.13,
+        2853.51
+      ],
+      "saved_device_mb": 4857.471,
+      "saved_cpu_offload_mb": 3865.412,
+      "peak_cuda_mb": 34876.08
+    }
+  ],
+  "scoring_fusion_timing": {
+    "scoring_only": {
+      "mean": 2479.9,
+      "median": 2479.94,
+      "std": 4.43,
+      "samples": [
+        2480.91,
+        2485.86,
+        2479.94,
+        2473.45,
+        2479.35
+      ]
+    },
+    "scoring_plus_1hop": {
+      "mean": 2587.51,
+      "median": 2588.62,
+      "std": 4.3,
+      "samples": [
+        2582.42,
+        2583.61,
+        2588.62,
+        2590.89,
+        2592.02
+      ],
+      "harvest_mode": "streaming_zero_cache",
+      "backbone_forward_count": 1,
+      "qk_cache_bytes": 0,
+      "achieved_ratio": 0.2,
+      "backbone_plus_harvest_median_ms": 1600.78,
+      "lm_head_median_ms": 984.2,
+      "selection_median_ms": 2.91
+    },
+    "incremental_1hop_mean_ms": 107.61,
+    "incremental_1hop_median_ms": 108.68,
+    "old_lp_max_abs_diff": 0.0,
+    "entropy_max_abs_diff": 0.0
+  }
+}
