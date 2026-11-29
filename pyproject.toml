@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdwb"
+version = "0.1.0"
+description = "Causal Decision-Window Backprop (CDWB): Selective Token-Graph Backpropagation for Long-Context LLM Post-Training"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Tony Fu" }]
+requires-python = ">=3.10"
+keywords = ["pytorch", "triton", "llm", "long-context", "lora", "backpropagation"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.5.0",
+    "transformers>=4.51.0",
+    "datasets>=2.19.0",
+    "numpy>=1.26.0",
+]
+
+[project.urls]
+Repository = "https://github.com/tf9926/cdwb"
+
+[project.optional-dependencies]
+plots = [
+    "matplotlib>=3.8.0",
+]
+modal = [
+    "modal>=1.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "matplotlib>=3.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cdwb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

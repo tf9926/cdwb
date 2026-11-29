@@ -1,0 +1,19 @@
+# Python / virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Experiment outputs & logs
+outputs/
+*.log
+*.pt
+*.pth
+*.safetensors
+.DS_Store
