@@ -79,6 +79,8 @@ OPTIONAL_ARMS: tuple[str, ...] = (
     "dense_partial_ckpt_50",
     "dense_partial_ckpt_33",
     "prefix_stopgrad_u_ckpt",
+    "local_window_u_ckpt",
+    "head_tail_window_u_ckpt",
     "resnorm_nested_u_ckpt",
     "cdwb_nested_cached_u_ckpt",
     "random_u_3ep_u_ckpt",
@@ -894,6 +896,80 @@ def select_random_causal_mask(
     return mask.to(device=device)
 
 
+def select_local_window_mask(
+    seq_len: int,
+    pos_s: torch.Tensor,
+    *,
+    target_ratio: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Deterministic causal recency/local-window active mask `U >= S` with `|U| = round(target_ratio * T)`.
+
+    Keeps all supervised positions `S` plus the most recent causal non-`S` context positions
+    (`t <= max(S)`) immediately preceding the supervised region.
+    """
+    s_raw = pos_s.detach().to(device="cpu", dtype=torch.long)
+    s_cpu = torch.unique(s_raw[(s_raw >= 0) & (s_raw < seq_len)], sorted=True)
+    target_budget = max(int(s_cpu.numel()), min(seq_len, int(round(float(target_ratio) * seq_len))))
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    mask[s_cpu] = True
+
+    eligible = torch.ones(seq_len, dtype=torch.bool)
+    eligible[s_cpu] = False
+    if s_cpu.numel() > 0:
+        max_s = int(s_cpu[-1].item())
+        if max_s + 1 < seq_len:
+            eligible[max_s + 1 :] = False
+
+    cand = eligible.nonzero(as_tuple=False).reshape(-1)
+    rem_budget = max(0, target_budget - int(s_cpu.numel()))
+    if rem_budget > 0 and cand.numel() > 0:
+        k_pick = min(rem_budget, int(cand.numel()))
+        mask[cand[-k_pick:]] = True
+    return mask.to(device=device)
+
+
+def select_head_tail_window_mask(
+    seq_len: int,
+    pos_s: torch.Tensor,
+    *,
+    target_ratio: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Deterministic head+tail causal window active mask `U >= S` with `|U| = round(target_ratio * T)`.
+
+    Keeps all supervised positions `S` plus an even split of the earliest causal context positions
+    (prompt head / issue description) and most recent causal context positions (recency tail).
+    """
+    s_raw = pos_s.detach().to(device="cpu", dtype=torch.long)
+    s_cpu = torch.unique(s_raw[(s_raw >= 0) & (s_raw < seq_len)], sorted=True)
+    target_budget = max(int(s_cpu.numel()), min(seq_len, int(round(float(target_ratio) * seq_len))))
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    mask[s_cpu] = True
+
+    eligible = torch.ones(seq_len, dtype=torch.bool)
+    eligible[s_cpu] = False
+    if s_cpu.numel() > 0:
+        max_s = int(s_cpu[-1].item())
+        if max_s + 1 < seq_len:
+            eligible[max_s + 1 :] = False
+
+    cand = eligible.nonzero(as_tuple=False).reshape(-1)
+    rem_budget = max(0, target_budget - int(s_cpu.numel()))
+    n_cand = int(cand.numel())
+    if rem_budget > 0 and n_cand > 0:
+        if rem_budget >= n_cand:
+            mask[cand] = True
+        else:
+            k_head = rem_budget // 2
+            k_tail = rem_budget - k_head
+            if k_head > 0:
+                mask[cand[:k_head]] = True
+            if k_tail > 0:
+                mask[cand[-k_tail:]] = True
+    return mask.to(device=device)
+
+
 # ======================================================================================
 # Held-Out Evaluation (Patch NLL / Acc & Edit-Line NLL / Acc)
 # ======================================================================================
@@ -1298,6 +1374,28 @@ def train_one_arm(
                         # detached from backward; zero backbone selection pass).
                         shared_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
                         shared_mask[pos_s] = True
+                        select_alloc_sec_total += _sync_time(device) - t_sel0
+                        active_ratios.append(float(shared_mask.float().mean().item()))
+                    elif arm == "local_window_u_ckpt":
+                        # Contiguous recency/local-window baseline: S union the most recent causal
+                        # context positions up to target_ratio (zero backbone selection pass).
+                        shared_mask = select_local_window_mask(
+                            seq_len,
+                            pos_s,
+                            target_ratio=float(args.target_ratio),
+                            device=device,
+                        )
+                        select_alloc_sec_total += _sync_time(device) - t_sel0
+                        active_ratios.append(float(shared_mask.float().mean().item()))
+                    elif arm == "head_tail_window_u_ckpt":
+                        # Head+tail window baseline: S union 50% prompt head (issue description) +
+                        # 50% trailing recency context up to target_ratio (zero selection pass).
+                        shared_mask = select_head_tail_window_mask(
+                            seq_len,
+                            pos_s,
+                            target_ratio=float(args.target_ratio),
+                            device=device,
+                        )
                         select_alloc_sec_total += _sync_time(device) - t_sel0
                         active_ratios.append(float(shared_mask.float().mean().item()))
                     else:

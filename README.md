@@ -51,7 +51,7 @@ Qwen3-8B in BF16, batch size 1, synthetic inputs with 8% supervised positions, m
 | LoRA r=32, 32K | 4.91 s, 35.9 GiB | 2.69 s, 19.4 + 22.5 GiB host | 1.83x |
 | LoRA r=32, 64K | 14.63 s, 56.2 GiB | 7.02 s, 22.9 + 45.0 GiB host | 2.08x |
 
-AdamW with FP32 master weights for 8B parameters does not fit next to full-FT weights and gradients on a single 80 GB H100.
+AdamW with FP32 master weights for 8B parameters does not fit next to full-FT weights and gradients on a single 80 GB H100. Giving compiled dense training pinned CPU activation offload (75%, 50%, or 0% checkpointing, excluding parameters) was slower than GPU full-layer checkpointing at every length: at 64K, full FT slowed from 15.23 s to 21.34–34.99 s (92.7–305.8 GiB host) and LoRA from 14.63 s to 17.44–23.35 s, because PCIe traffic costs more than H100 recomputation.
 
 ### Held-out loss
 
@@ -61,11 +61,13 @@ SWE-bench gold-patch SFT on Qwen3-8B LoRA, contexts up to 12K (4.9% supervised),
 |---|---:|---:|---:|---:|
 | Dense (full ckpt) | 0.6688 | 0.6707 | 12.41 | 23.1 GiB |
 | CDWB (epoch-0 cached) | 0.6698 | 0.6738 | 8.44 | 21.2 GiB |
-| Residual-norm top-k (local proxy) | 0.6730 | 0.6771 | 9.53 | 21.2 GiB |
+| Head+tail window (50/50) | 0.6710 | 0.6740 | 5.66 | 21.2 GiB |
+| Local window (recency) | 0.6717 | 0.6751 | 5.79 | 21.2 GiB |
 | Random extra context (local proxy) | 0.6728 | 0.6761 | 6.06 | 21.2 GiB |
+| Residual-norm top-k (local proxy) | 0.6730 | 0.6771 | 9.53 | 21.2 GiB |
 | Loss tokens only | 0.6735 | 0.6758 | 5.35 | 20.7 GiB |
 
-CDWB closes 80.3% of the held-out patch-NLL gap (0.0047 NLL total) between "loss tokens only" and dense, versus 12.4% for our residual-norm stand-in and 15.1% for random extra context (both are local proxies running on CDWB's runtime, not the published TokenDrop or TokenTune implementations). On edit lines, CDWB still trails fully checkpointed dense by +0.0030 NLL (40.6% gap closure). On seed 42, checkpointing half the dense layers (59.9 GiB peak) narrows CDWB's speedup to 1.18x.
+CDWB closes 80.3% of the held-out patch-NLL gap (0.0047 NLL total) between "loss tokens only" and dense, beating head+tail window (54.8%, paired 95% CI [-0.0023, -0.0002]), local recency window (39.0%), random extra context (15.1%), and our residual-norm stand-in (12.4%) on 3/3 seeds (random and residual-norm are local proxies on CDWB's runtime, not the published TokenTune or TokenDrop implementations). On edit lines, CDWB trails fully checkpointed dense by +0.0030 NLL (40.6% gap closure) and is statistically tied with head+tail window (0.6740 in 5.66 min with no selection pass). On seed 42, checkpointing half the dense layers (59.9 GiB peak) narrows CDWB's speedup to 1.18x.
 
 SWE-smith multi-turn trajectories, one seed per row, compared against eager fully checkpointed dense:
 
@@ -82,7 +84,7 @@ In the 32K LoRA run, a compiled dense arm also ran in 800 s at 0.2376 assistant 
 - In the 32K full-FT SWE-smith run, CDWB kept KV in FP8 on GPU and used more GPU memory than dense (73.7 vs. 65.4 GiB peak allocated).
 - In the 64K LoRA probe (`stream_cpu`), peak allocated GPU memory fell from 50.6 to 23.1 GiB, but peak reserved GPU memory was higher for CDWB (58.7 vs. 52.4 GiB), and both CDWB and dense produced 2/32 exact actions after 4 optimizer updates.
 - Dropped context tokens receive exact zero gradient without importance-sampling rescaling, so parameter gradients are biased.
-- No head-to-head benchmarks yet against FlashAttention-3, Liger Kernel, TokenSeek, LazyFlash, dense host activation offload, or a local-window selector. We have not measured Docker SWE-bench resolve rate.
+- No head-to-head benchmarks yet against FlashAttention-3, Liger Kernel, TokenSeek, or LazyFlash, and our dense CPU offload baseline uses a default-stream per-node hook rather than a custom multi-stream prefetch ring. We have not measured Docker SWE-bench resolve rate.
 
 ## More
 

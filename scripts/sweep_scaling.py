@@ -72,6 +72,9 @@ DENSE_MODES = (
     "dense_full_ckpt_compiled",
     "dense_partial_ckpt_50_compiled",
     "dense_nockpt_compiled",
+    "dense_partial_ckpt_75_cpu_offload_compiled",
+    "dense_partial_ckpt_50_cpu_offload_compiled",
+    "dense_nockpt_cpu_offload_compiled",
 )
 CANONICAL_CDWB_MODES = ("cdwb_exact", "cdwb_resident_fp8", "cdwb_stream_cpu")
 CANONICAL_MODES = ("dense_nockpt", "dense_full_ckpt", *CANONICAL_CDWB_MODES)

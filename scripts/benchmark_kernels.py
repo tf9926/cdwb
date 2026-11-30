@@ -63,6 +63,15 @@ DENSE_HF_MODES: tuple[str, ...] = (
     "dense_full_ckpt_compiled",
     "dense_partial_ckpt_50_compiled",
     "dense_nockpt_compiled",
+    "dense_partial_ckpt_75_cpu_offload_compiled",
+    "dense_partial_ckpt_50_cpu_offload_compiled",
+    "dense_nockpt_cpu_offload_compiled",
+)
+
+DENSE_CPU_OFFLOAD_MODES: tuple[str, ...] = (
+    "dense_partial_ckpt_75_cpu_offload_compiled",
+    "dense_partial_ckpt_50_cpu_offload_compiled",
+    "dense_nockpt_cpu_offload_compiled",
 )
 
 HF_MODES: tuple[str, ...] = (
@@ -86,7 +95,132 @@ ALL_HF_MODES: tuple[str, ...] = (
     "dense_full_ckpt_compiled",
     "dense_partial_ckpt_50_compiled",
     "dense_nockpt_compiled",
+    *DENSE_CPU_OFFLOAD_MODES,
 )
+
+
+class _HostOffloadOOMError(RuntimeError):
+    """Raised when activation CPU offload exceeds the configured host-RAM safety cap."""
+
+
+def _detect_host_offload_cap_bytes(fraction: float = 0.65, fallback_gib: float = 48.0) -> int:
+    """Derive a safe pinned-host offload cap from Linux cgroup limits or /proc/meminfo."""
+    candidates: list[int] = []
+    # cgroup v2 limit
+    for p in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        try:
+            raw = p.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                val = int(raw)
+                if 1024**3 <= val < (1 << 50):  # ignore sentinel "unlimited" values
+                    candidates.append(val)
+        except OSError:
+            pass
+    # /proc/meminfo MemAvailable
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                if kb > 0:
+                    candidates.append(kb * 1024)
+                break
+    except OSError:
+        pass
+    if not candidates:
+        return int(fallback_gib * (1024**3))
+    return max(2 * (1024**3), int(min(candidates) * fraction))
+
+
+class _ActivationCPUOffload(torch.autograd.graph.saved_tensors_hooks):
+    """Activation-only pinned host CPU offload hook (excludes model parameters & tiny buffers).
+
+    Unlike naive `torch.autograd.graph.save_on_cpu(pin_memory=True)` (which also copies all
+    saved `nn.Parameter` weights to host and back), this keeps parameters and small metadata
+    tensors (`< min_offload_bytes`) resident on GPU, detaches all returned tensors to prevent
+    reference-cycle leaks on abort, and enforces a cgroup-derived host-RAM safety cap (`HOST_CAP`)
+    to avoid container SIGKILLs.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        pin_memory: bool = True,
+        min_offload_bytes: int = 1024 * 1024,
+        max_host_bytes: int | None = None,
+        measure_saved: bool = False,
+        offload_cpu_for_test: bool = False,
+    ) -> None:
+        param_ptrs: set[int] = set()
+        for p in model.parameters():
+            param_ptrs.add(int(p.untyped_storage().data_ptr()))
+
+        self.max_host_bytes = (
+            int(max_host_bytes) if max_host_bytes is not None else _detect_host_offload_cap_bytes()
+        )
+        self.device_bytes = 0
+        self.cpu_offload_bytes = 0
+        self._live_host_bytes = 0
+        self._peak_host_bytes = 0
+        seen_gpu_ptrs: set[int] = set()
+
+        def pack_hook(tensor: torch.Tensor):
+            if tensor.numel() == 0 or tensor.is_sparse:
+                return (False, tensor.detach())
+            if tensor.device.type != "cuda" and not offload_cpu_for_test:
+                return (False, tensor.detach())
+            st = tensor.untyped_storage()
+            ptr = int(st.data_ptr())
+            if isinstance(tensor, nn.Parameter) or ptr in param_ptrs:
+                return (False, tensor.detach())
+            nbytes = int(tensor.numel() * tensor.element_size())
+            if nbytes < min_offload_bytes:
+                if measure_saved and ptr not in seen_gpu_ptrs:
+                    seen_gpu_ptrs.add(ptr)
+                    self.device_bytes += int(st.nbytes())
+                return (False, tensor.detach())
+
+            if self._live_host_bytes + nbytes > self.max_host_bytes:
+                raise _HostOffloadOOMError(
+                    f"Activation CPU offload exceeded host cap "
+                    f"({(self._live_host_bytes + nbytes) / 1024**3:.2f} GiB > "
+                    f"{self.max_host_bytes / 1024**3:.2f} GiB)"
+                )
+
+            use_pin = bool(pin_memory and tensor.device.type == "cuda")
+            t_det = tensor.detach()
+            if any(s == 0 for s in t_det.stride()):
+                # Preserve exact broadcast strides for torch.compile backward without copying.
+                return (False, t_det)
+            try:
+                packed = torch.empty_like(
+                    t_det,
+                    device="cpu",
+                    pin_memory=use_pin,
+                    memory_format=torch.preserve_format,
+                )
+            except RuntimeError as exc:
+                raise _HostOffloadOOMError(f"Pinned host allocation failed: {exc}") from exc
+            packed.copy_(t_det, non_blocking=use_pin)
+            self._live_host_bytes += nbytes
+            if self._live_host_bytes > self._peak_host_bytes:
+                self._peak_host_bytes = self._live_host_bytes
+            if measure_saved:
+                self.cpu_offload_bytes += nbytes
+            return (True, (tensor.device, packed, nbytes))
+
+        def unpack_hook(saved):
+            is_offloaded, payload = saved
+            if not is_offloaded:
+                return payload
+            dev, packed, nbytes = payload
+            self._live_host_bytes = max(0, self._live_host_bytes - nbytes)
+            use_pin = bool(pin_memory and dev.type == "cuda")
+            out = torch.empty_like(packed, device=dev, memory_format=torch.preserve_format)
+            out.copy_(packed, non_blocking=use_pin)
+            return out
+
+        super().__init__(pack_hook, unpack_hook)
 
 
 def build_ramped_nested_pos_u(
@@ -253,7 +387,9 @@ def benchmark_hf_mode(
         "dense_full_ckpt_compiled",
         "dense_partial_ckpt_50_compiled",
         "dense_nockpt_compiled",
+        *DENSE_CPU_OFFLOAD_MODES,
     )
+    is_cpu_offload_dense = mode_name in DENSE_CPU_OFFLOAD_MODES
     is_dense = mode_name in DENSE_HF_MODES
     rho_eff = float(pos_u.numel()) / max(1, seq_len)
 
@@ -268,9 +404,18 @@ def benchmark_hf_mode(
         nested_pos_u = build_ramped_nested_pos_u(seq_len, n_layers, pos_s, rho_eff, device)
 
     def _configure_ckpt_for_mode() -> None:
-        if mode_name in ("dense_full_ckpt", "dense_full_ckpt_compiled"):
+        if mode_name in (
+            "dense_full_ckpt",
+            "dense_full_ckpt_compiled",
+        ):
             configure_partial_checkpointing(model, 1.0)
-        elif mode_name in ("dense_partial_ckpt_50", "dense_partial_ckpt_50_compiled"):
+        elif mode_name == "dense_partial_ckpt_75_cpu_offload_compiled":
+            configure_partial_checkpointing(model, 0.75)
+        elif mode_name in (
+            "dense_partial_ckpt_50",
+            "dense_partial_ckpt_50_compiled",
+            "dense_partial_ckpt_50_cpu_offload_compiled",
+        ):
             configure_partial_checkpointing(model, 0.50)
         else:
             configure_partial_checkpointing(model, 0.0)
@@ -302,7 +447,26 @@ def benchmark_hf_mode(
         if is_dense:
             _sync(device)
             t0 = time.perf_counter()
-            if measure_saved:
+            if is_cpu_offload_dense:
+                offload_ctx = _ActivationCPUOffload(
+                    model,
+                    pin_memory=(device.type == "cuda"),
+                    measure_saved=measure_saved,
+                )
+                with offload_ctx:
+                    h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
+                    loss = cdwb_selective_ce_loss(
+                        h,
+                        model.lm_head.weight,
+                        targets,
+                        pos_s,
+                        chunk_size=eff_ce_chunk,
+                        use_liger=eff_use_liger,
+                    )
+                if measure_saved:
+                    dev_bytes = offload_ctx.device_bytes
+                    cpu_bytes = offload_ctx._peak_host_bytes
+            elif measure_saved:
                 with track_saved_activation_bytes(exclude_params=model, primary_device=device) as mem:
                     h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
                     loss = cdwb_selective_ce_loss(
@@ -470,7 +634,25 @@ def benchmark_hf_mode(
             "saved_cpu_offload_mb": round(cpu_bytes / 1e6, 3),
             "peak_cuda_mb": round(peak_cuda_mb, 2),
         }
-    except torch.cuda.OutOfMemoryError as exc:
+    except _HostOffloadOOMError as exc:
+        peak_oom_mb = torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
+        print(f"  [HOST_CAP] {mode_name} (phase={phase}): {exc}", flush=True)
+        traceback.clear_frames(exc.__traceback__)
+        oom_info = {
+            "mode": mode_name,
+            "status": "HOST_CAP",
+            "oom_phase": phase,
+            "error": str(exc),
+            "fwd_ms": None,
+            "bwd_ms": None,
+            "step_ms": None,
+            "step_median_ms": None,
+            "step_std_ms": None,
+            "saved_device_mb": None,
+            "saved_cpu_offload_mb": None,
+            "peak_cuda_mb": round(peak_oom_mb, 2),
+        }
+    except (torch.cuda.OutOfMemoryError, MemoryError) as exc:
         peak_oom_mb = torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
         cur_oom_mb = torch.cuda.memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
         tb_tail = "".join(traceback.format_tb(exc.__traceback__)[-5:])
@@ -829,7 +1011,25 @@ def benchmark_mode(
             "saved_cpu_offload_mb": round(cpu_bytes / 1e6, 3),
             "peak_cuda_mb": round(peak_cuda_mb, 2),
         }
-    except torch.cuda.OutOfMemoryError as exc:
+    except _HostOffloadOOMError as exc:
+        peak_oom_mb = torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
+        print(f"  [HOST_CAP] {mode_name} (phase={phase}): {exc}", flush=True)
+        traceback.clear_frames(exc.__traceback__)
+        oom_info = {
+            "mode": mode_name,
+            "status": "HOST_CAP",
+            "oom_phase": phase,
+            "error": str(exc),
+            "fwd_ms": None,
+            "bwd_ms": None,
+            "step_ms": None,
+            "step_median_ms": None,
+            "step_std_ms": None,
+            "saved_device_mb": None,
+            "saved_cpu_offload_mb": None,
+            "peak_cuda_mb": round(peak_oom_mb, 2),
+        }
+    except (torch.cuda.OutOfMemoryError, MemoryError) as exc:
         peak_oom_mb = torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
         traceback.clear_frames(exc.__traceback__)
         oom_info = {

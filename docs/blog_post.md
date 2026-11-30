@@ -6,13 +6,13 @@ We tried the cheapest training loop we could think of: let Qwen3-8B (LoRA, r=32)
 
 Could we buy that loss back by differentiating through a small slice of the prompt?
 
-## Random and residual-norm heuristics barely helped
+## Simple heuristics: random, residual-norm, and fixed windows
 
-We tested two simple selectors that bring total active tokens to 20% of the sequence while keeping all supervised positions active: uniform random extra context (a local TokenTune-style stand-in) and keeping the context tokens with the largest forward residual updates (a local residual-norm stand-in, without TokenDrop's cumulative/lazy scheduling).
+We tested four cheap selectors that bring total active tokens to 20% of the sequence while keeping all supervised positions active: uniform random extra context (a local TokenTune-style stand-in), keeping the context tokens with the largest forward residual updates (a local residual-norm stand-in, without TokenDrop's cumulative/lazy scheduling), a pure recency window right before the patch, and a 50/50 head+tail window (keeping the start of the prompt where the issue description sits plus the trailing context before the patch).
 
-Across the same three SWE-bench seeds, random extra context recovered 15.1% of the 0.0047 patch-NLL gap between stop-grad and dense training, and residual-norm top-k recovered 12.4%. Neither was statistically separable from detaching the entire prompt on patch NLL, and both had slightly worse mean edit-line NLL than stop-grad.
+Across the same three SWE-bench seeds, random extra context recovered 15.1% of the 0.0047 patch-NLL gap between stop-grad and dense training, and residual-norm top-k recovered 12.4%. Neither was statistically separable from detaching the entire prompt on patch NLL, and both had slightly worse mean edit-line NLL than stop-grad. Our guess is that when only 5% of tokens carry loss, generic forward salience has no way to tell whether a loud token in a file dump actually influenced the patch.
 
-Our guess is that when only 5% of tokens carry loss, generic forward salience has no way to tell whether a loud token in a file dump actually influenced the patch. A token can trigger a big hidden-state update because it sits in an unusual file header or stack trace that the patch never touches.
+Fixed positional windows did much better, with zero selection pass. Keeping the trailing recency window recovered 39.0% of the patch-NLL gap (0.6717, in 5.79 minutes), and the 50/50 head+tail window recovered 54.8% (0.6710, in 5.66 minutes) and 35.4% on edit-line NLL (0.6740). Head+tail is a surprisingly strong zero-overhead baseline on structured coding prompts, though it still left a statistically significant +0.0021 patch-NLL gap to dense.
 
 ## Following attention backward
 
@@ -26,9 +26,9 @@ $$S \subseteq U_{L-1} \subseteq U_{L-2} \subseteq \dots \subseteq U_0 \subseteq 
 
 We budget 20% of token-layer slots on average across layers ($\rho = 0.20$). Because keys and values outside $U_\ell$ are detached and $U_{\ell+1} \subseteq U_\ell$, every dropped token gets an exact 0.0 hidden-state gradient. This is a biased estimator: dropped tokens receive zero gradient with no importance-sampling rescaling, so everything rides on attention picking the right context. What support isolation buys is the right to skip backward norms, QKV projections, and SwiGLU MLPs on the other 80% of tokens.
 
-On the three-seed SWE-bench benchmark at $\rho = 0.20$ (with masks cached from epoch 0), CDWB closed 80.3% of the 0.0047 patch-NLL gap (0.6698 vs. 0.6688 dense and 0.6735 stop-grad) and beat both local proxies on all three seeds, in 8.44 minutes versus 12.41 for dense and 5.35 for stop-grad. On edited lines the estimate was weaker: 40.6% gap closure, with a +0.0030 remaining gap to dense and a paired interval against stop-grad that crosses zero. On seed 42, checkpointing half the dense layers (59.9 GiB peak) narrows CDWB's speedup to 1.18x.
+On the three-seed SWE-bench benchmark at $\rho = 0.20$ (with masks cached from epoch 0), CDWB closed 80.3% of the 0.0047 patch-NLL gap (0.6698 vs. 0.6688 dense and 0.6735 stop-grad) in 8.44 minutes, compared to 12.41 for dense, 5.66 for head+tail, and 5.35 for stop-grad. It beat all four heuristic selectors on patch NLL on every seed, including head+tail (-0.0012, unadjusted paired 95% CI [-0.0023, -0.0002], winning 60/100 PRs, with seed 44 only -0.0005) and recency (-0.0019, [-0.0034, -0.0005]). On edited lines the picture was much tighter: CDWB closed 40.6% of the gap (0.6738 vs. 0.6707 dense, a remaining +0.0030 [+0.0002, +0.0060] gap to dense, with its paired interval against stop-grad crossing zero), and head+tail reached essentially the same edit-line NLL (0.6740; paired difference -0.0003, CI [-0.0022, +0.0016]) 1.49x faster. On seed 42, checkpointing half the dense layers (59.9 GiB peak) narrows CDWB's speedup to 1.18x.
 
-![SWE-bench 3-seed Patch NLL and wall time](../assets/swebench_3seed_h100.png)
+![SWE-bench 3-seed 7-arm Patch NLL and wall time](../assets/swebench_3seed_h100.png)
 
 ## Making it fast at 32K and 64K
 
@@ -50,6 +50,8 @@ Below are median step times over 4 iterations (batch size 1, synthetic inputs wi
 | LoRA r=32, 64K | 14.63 s, 56.2 GiB GPU | 7.02 s, 22.9 GiB GPU + 45.0 GiB host | 2.08x |
 
 Adding AdamW with FP32 master weights for 8B parameters does not fit alongside full-FT weights and gradients on one 80 GB card. Also, with supplied synthetic masks at 64K (which drop host staging to 7.2 GiB), a flat 20% active set runs as fast as the nested cone (6.18 s vs. 6.20 s), so nesting costs nothing in speed; whether it helps quality rests on a single seed (-0.0011 patch NLL, CI touching zero).
+
+What if we also let compiled dense training offload activations to pinned host RAM instead of checkpointing every layer? In separate pinned-H100 runs with a parameter-excluding offload hook (default CUDA stream, per-node packing matching PyTorch's `save_on_cpu`, ~1% duplication), every dense offload setting was slower than GPU-only full checkpointing. At 64K full FT, step time rose from 15.23 s to 21.34 s (75% ckpt, 92.7 GiB host), 25.92 s (50% ckpt, 163.7 GiB host), and 34.99 s (0% ckpt, 305.8 GiB host); on 64K LoRA, it rose from 14.63 s to 17.44–23.35 s. On an H100, recomputing a dense layer on GPU is faster than shipping its full-length activations over PCIe and back. CDWB comes out ahead because it ships 45.0 GiB (or 27.0 GiB with `recompute_o_active`) asynchronously while skipping 80% of the backward compute.
 
 ## Real multi-turn trajectories
 
@@ -89,4 +91,4 @@ disable_cdwb(model)
 
 For the single-pass 32K and 64K streaming context, HuggingFace Trainer/TRL wrappers, or the GRPO policy-backward hook, see the [API guide](dropin_api.md). Full benchmark tables, paired 95% CIs, gradient-fidelity diagnostics (A100), three SWE-bench control arms that landed on H200, and related-work comparisons (TokenTune, TokenDrop, TokenSeek, LazyFlash) are in [docs/benchmarks.md](benchmarks.md), raw JSONs live in [results/modal_verified](../results/modal_verified), and the full write-up is in [paper/main.tex](../paper/main.tex).
 
-After four updates at 64K, both dense and CDWB got 2 of 32 held-out actions exactly right. The open question is whether that loss gap turns into pass@1 gains after a few hundred updates: does CDWB solve more held-out SWE-bench issues on the first try than stop-grad?
+After four updates at 64K, both dense and CDWB got 2 of 32 held-out actions exactly right. The open question is whether that loss gap turns into pass@1 gains after a few hundred updates: does CDWB solve more held-out SWE-bench issues on the first try than stop-grad or a simple head+tail window?

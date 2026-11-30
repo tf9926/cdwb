@@ -1330,6 +1330,7 @@ def main(
     modes: str = "",
     fast_decode: bool = False,
     seed: int = 42,
+    seeds: str = "",
     data_seed: int = -1,
     # Stage A scaling & Stage B multi-turn trajectory options
     full_ft: bool = False,
@@ -1575,6 +1576,44 @@ def main(
 
     def _save_artifacts(res_obj: dict[str, Any]) -> list[Path]:
         return _save_artifacts_to(res_obj, local_out)
+
+    if stage == "swebench-sft-arms-multiseed":
+        arm_list = [m.strip() for m in modes.split(",") if m.strip()]
+        seed_list = [int(s.strip()) for s in (seeds or str(seed)).split(",") if s.strip()]
+        if not arm_list:
+            raise ValueError("swebench-sft-arms-multiseed requires --modes <comma-arms>")
+        print(
+            f"[modal] {stage}: spawning {len(arm_list) * len(seed_list)} parallel {gpu_tag} containers "
+            f"for arms={arm_list} x seeds={seed_list} (reusing pre_eval.json, data_seed={data_seed})...",
+            flush=True,
+        )
+        calls = [
+            (
+                arm,
+                sd,
+                fn.spawn(
+                    "swebench-sft-arm", model, seq_len, rho, context_len, num_rollouts, num_steps, iters,
+                    measure_selection, model_kind, enable_thinking, max_new_tokens,
+                    dataset, group_size, eval_size, ppo_epochs,
+                    seq_lens, rhos, eval_batch_size, groups_per_step, top_frac, packed_kernels, allow_short_regime,
+                    measure_scoring_fusion, arm, fast_decode, sd, data_seed,
+                ),
+            )
+            for arm in arm_list
+            for sd in seed_list
+        ]
+        failed: list[tuple[str, int, int]] = []
+        for arm, sd, call in calls:
+            arm_res = call.get()
+            saved = _save_artifacts(arm_res)
+            arm_rc = int(arm_res.get("returncode", 1))
+            print(f"[modal] swebench-sft-arm={arm} seed={sd} finished rc={arm_rc} saved={saved}", flush=True)
+            if arm_rc != 0 or not saved:
+                failed.append((arm, sd, arm_rc))
+        if failed:
+            print(f"[modal] {stage} had failures: {failed}", flush=True)
+            raise SystemExit(failed[0][2] or 1)
+        return
 
     if stage in ("swebench-sft-parallel", "swebench-rft-parallel"):
         arm_list = [
