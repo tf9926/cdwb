@@ -168,6 +168,41 @@ with cdwb_policy_backward_context(policy_model, token_ids, action_mask, config=c
 | **TokenDrop** (ICML) | Forward residual-update magnitude ($\|h_{\ell+1}-h_\ell\|$) with cumulative/lazy scheduling | Backward skipped on low-update tokens | Forward-update salience; not conditioned on supervised tokens $S$ | Dense forward; standard weights | In 3-seed Qwen3-8B SWE-bench SFT ($\rho=0.20$), a global residual-norm proxy (`tokendrop_global`) recovers 12.4% of context-path gain over `prefix_stopgrad`. |
 | **TokenSeek** (ICLR) | Instance-aware attention + gradient token importance | Token ditching for activation memory reduction | Per-instance token retention; does not enforce top-down nested causal cones with sparse-KV Flash backward | Drop-in fine-tuning plugin | Targets instance-aware memory reduction via token ditching rather than nested causal-cone KV-detach isolation + sparse-KV Triton backward. |
 | **LazyFlash** ([arXiv:2610.31911](https://arxiv.org/abs/2610.31911)) | Attention-output gradient norm ($\|dO\|$) per query block + importance sampling | Tiled FlashAttention backward only | Query-block skipping inside attention backward; MLP/norm/projection activations remain dense | Forward-dense; standard vLLM export | Accelerates attention backward only (complementary to CDWB); does not prune MLP/projection activation storage or build cross-layer causal cones. |
-| **CDWB** (this library) | Reverse-depth-weighted incoming attention mass from supervised tokens $S$ | **Both** sparse-KV Flash backward **and** packed-`U` MLP/QKV/norm U-checkpointing | Top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ with exact `0.0` gradient on $U_\ell^c$ | 100% dense forward; zero-artifact `state_dict` for vLLM / SGLang | Recovers **80.3%** of dense context-path Patch NLL gain over `prefix_stopgrad` on 3-seed Qwen3-8B SWE-bench SFT ($\rho=0.20$), with 1.47x wall-clock speedup vs. full-ckpt dense and 1.27x speedup + 2.83x lower peak VRAM vs. 50%-ckpt dense. |
+| **CDWB** (this library) | Reverse-depth-weighted incoming attention mass from supervised tokens $S$ | **Both** sparse-KV Flash backward **and** packed-`U` MLP/QKV/norm U-checkpointing | Top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ with exact `0.0` gradient on $U_\ell^c$ | 100% dense forward; zero-artifact `state_dict` for vLLM / SGLang | Recovers **80.3%** of dense context-path Patch NLL gain over `prefix_stopgrad` on 3-seed Qwen3-8B SWE-bench SFT ($\rho=0.20$), with 1.47x wall-clock speedup vs. full-ckpt dense and 1.18x matched seed-42 speedup + 2.82x lower peak VRAM vs. 50%-ckpt dense. |
 
-*Note: SWE-bench comparisons against `tokendrop_global` and `random_u` refer to the local residual-norm and random proxies benchmarked under CDWB's U-checkpointing runtime in `README.md`, not the official TokenDrop or TokenTune codebases.*
+*Note: SWE-bench comparisons against `tokendrop_global` and `random_u` refer to the local residual-norm and random proxies benchmarked under CDWB's U-checkpointing runtime in `docs/benchmarks.md`, not the official TokenDrop or TokenTune codebases.*
+
+
+---
+
+## Single-Pass Training at 32K-64K
+
+The default `enable_cdwb` wrapper runs a separate `no_grad` pass to select tokens and keeps inactive KV in `resident_fp8` on GPU. The synthetic 32K and 64K H100 step-time benchmarks use `CDWBPackedContext` directly so token selection happens inside the single training forward pass (`online_select_ratio`) and activations stage asynchronously to pinned host RAM (`kv_storage="stream_cpu"`):
+
+```python
+from cdwb import extract_supervised_positions
+from cdwb.hf_patch import CDWBPackedContext
+from cdwb.packed_ops import cdwb_selective_ce_loss
+
+# input_ids, labels: shape [1, T], unpadded. Ignore tokens have label == -100.
+# Returns causal-shifted supervised indices and aligned [1, T] targets.
+supervised_positions, targets = extract_supervised_positions(labels=labels)
+
+optimizer.zero_grad(set_to_none=True)
+with CDWBPackedContext(
+    model,
+    pos_s=supervised_positions,
+    kv_storage="stream_cpu",
+    u_checkpointing=True,
+    online_select_ratio=0.20,
+    online_nested=True,
+    fwd_chunk_size=8192,
+    recompute_o_active=False,  # True cuts 64K pinned host staging from 45 to 27 GiB
+):
+    h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
+    loss = cdwb_selective_ce_loss(
+        h, model.lm_head.weight, targets, supervised_positions, chunk_size=1024
+    )
+    loss.backward()
+optimizer.step()
+```
