@@ -1,0 +1,504 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\newcommand{\sg}{\operatorname{sg}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\LCE}{\mathcal{L}}
+\newcommand{\cdwb}{\textsc{CDWB}}
+\DeclareRobustCommand{\bmath}[1]{{\boldmath\textbf{#1}}}
+
+\title{\textbf{Causal Decision-Window Backpropagation:}\\
+Attention-Guided Nested Sparse Backprop for Long-Context Agent Post-Training}
+
+\author{
+  Tony Fu\\
+  Independent Researcher\\
+  \texttt{tonyf9926@gmail.com}\\
+  \href{https://github.com/tf9926/cdwb}{\texttt{https://github.com/tf9926/cdwb}}
+}
+
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Long-context coding and tool-use post-training spans $16\text{K}$--$64\text{K}$ tokens while supervising only $5\%$--$15\%$ of positions $S$, yet standard training caches and backpropagates through all $T$ tokens. We introduce \textbf{Causal Decision-Window Backpropagation (\cdwb{})}, a forward-dense, backward-sparse PyTorch/Triton algorithm that leaves the forward pass unchanged (yielding dense checkpoints) while detaching keys/values outside a top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ built from one-hop attention mass from $S$. This defines a biased gradient estimator with exact inactive-token isolation ($\partial \LCE / \partial h_\ell[U_\ell^c]=0$) and rectangular $|I_\ell| \times |U_\ell|$ attention backward. On an $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) H100 across three experiments: (1) on synthetic \texttt{Qwen3-8B} $32\text{K}$--$64\text{K}$ fwd+bwd microbenchmarks ($\rho=0.20$), single-pass \cdwb{} achieves \bmath{$2.09\times$--$2.35\times$} Full-FT (without optimizer state) and \bmath{$1.83\times$--$2.08\times$} LoRA speedups over \texttt{torch.compile} + chunked-CE dense using $22.5$--$45.0\,\mathrm{GiB}$ pinned host RAM offload; (2) on $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT, \cdwb{} recovers \bmath{$80.3\%$} of Patch NLL context-path gain (vs.\ $12.4\%$ residual-norm and $15.1\%$ random proxies), with a $+0.0030$ Edit-Line NLL gap and \bmath{$1.18\times$} matched seed-$42$ speedup over $50\%$-ckpt dense; and (3) on \textsc{SWE-smith}, \cdwb{} accelerates $32\text{K}$ Full-FT (\texttt{Qwen3-4B}) by $2.13\times$ and a $4$-update $64\text{K}$ LoRA probe by $1.86\times$, whereas in $32\text{K}$ LoRA stop-grad and \cdwb{} had similar NLL.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Post-training large language models (LLMs) for real-world software engineering and multi-turn agentic workflows \citep{jimenez2024swebench,yang2025swesmith,qwen2025qwen3} requires training on sequences of $12\text{K}$--$64\text{K}$ tokens composed primarily of repository files, search results, compiler logs, and environment observations. Across both supervised fine-tuning (SFT) and reinforcement learning (e.g., GRPO \citep{shao2024deepseekmath}), cross-entropy or policy gradients are supported solely on a sparse subset of supervised tokens $S \subset \{0, \dots, T-1\}$---for example, $4.9\%$ patch tokens in \textsc{SWE-bench} gold-patch SFT or $11.5\%$--$15.5\%$ interleaved assistant spans in $32\text{K}$--$64\text{K}$ \textsc{SWE-smith} trajectories.
+
+Despite this sparsity in loss support, standard reverse-mode automatic differentiation backpropagates through and stores activations for all $T$ tokens across every transformer layer. At $32\text{K}$--$64\text{K}$ tokens on an $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) NVIDIA H100 GPU, the uncheckpointed and $50\%$-layer partial activation checkpointing configurations we tested exhaust device memory for both full fine-tuning (Full-FT) and LoRA \citep{hu2022lora}. Without activation offloading, practitioners in these regimes fall back to full-layer gradient checkpointing \citep{chen2016sublinear}, which pays an additional full forward pass per layer during backward while still executing dense $O(T^2)$ attention backward and dense $O(TD^2)$ MLP/projection backward over the $85\%$--$95\%$ of tokens carrying no direct loss term.
+
+A natural question is whether backward computation on unsupervised context tokens can simply be dropped. Two baselines illustrate why this trade-off is nontrivial:
+\begin{enumerate}
+  \item \textbf{Prefix stop-gradient ($U = S$):} Detaching all tokens outside $S$ eliminates context-path gradient flow entirely. On $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT, $32\text{K}$ Full-FT, and our $4$-update $64\text{K}$ \textsc{SWE-smith} LoRA probe, this degrades held-out assistant/patch negative log-likelihood (NLL) because representations of salient upstream context tokens never adapt to supervision at $S$. (Conversely, in our $32\text{K}$ LoRA \textsc{SWE-smith} run where supervised spans span $15.5\%$ of tokens, prefix stop-gradient and dense showed no clean Assistant NLL separation.)
+  \item \textbf{Loss-agnostic token selection:} Selecting active context tokens uniformly at random \citep{simoulin2024tokentune} or by forward residual-update magnitude $\|h_{\ell+1}-h_\ell\|$ \citep{kim2026tokendrop} ignores which context positions actually transmit information into $S$. On $3$-seed \textsc{SWE-bench} Lite SFT ($\rho=0.20$), our local proxies for residual-norm and random selection recover only $12.4\%$ and $15.1\%$ of the dense Patch NLL context-path gain over prefix stop-gradient, respectively---statistically indistinguishable from detaching $100\%$ of the prefix.
+\end{enumerate}
+
+We propose \textbf{Causal Decision-Window Backpropagation (\cdwb{})}, which selects active context tokens from one-hop incoming attention mass originating at supervised positions $S$. \cdwb{} leaves the forward pass unchanged, producing standard dense checkpoints compatible with inference engines such as vLLM \citep{kwon2023vllm} and SGLang \citep{zheng2024sglang} without serving-time modifications. In the backward pass, \cdwb{} restricts gradient propagation and packed activation recomputation to a per-layer \emph{top-down nested causal cone} $S \subseteq U_{L-1} \subseteq U_{L-2} \subseteq \dots \subseteq U_0$, heuristically allocated to maximize reverse-depth-weighted incoming attention mass from $S$ under a mean active-token budget $\rho = \frac{1}{L}\sum_{\ell=0}^{L-1}|U_\ell|/T$.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item \textbf{Nested Causal-Cone Support Isolation (Section~\ref{sec:method_theory}):} We show that in a Pre-LN causal Transformer with fixed masks, loss supported on $S$, and keys/values detached outside $U_\ell$, top-down nesting $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ yields a biased gradient estimator with exact zero inactive-token gradient isolation ($\partial \LCE / \partial h_\ell[U_\ell^c] = 0$) at every layer $\ell$, while shrinking each layer's active query domain to $I_\ell = U_{\ell+1} \subseteq U_\ell$.
+  \item \textbf{Single-Pass Online Harvesting \& Triton Sparse-KV Runtime (Section~\ref{sec:method_sys}):} We design a single-pass online harvester that scores one-hop incoming attention mass from post-RoPE $(Q_\ell[S], K_\ell, \mathrm{LSE}_\ell[S])$ during the training forward pass without a second backbone pass. We pair it with layer-level packed-$U$ checkpointing, chunked forward MLPs, chunked selective cross-entropy, rectangular Triton sparse-KV backward kernels ($|I_\ell| \times |U_\ell|$), asynchronous pinned host offloading (\texttt{stream\_cpu}), and optional active-only output recomputation (\texttt{recompute\_o\_active}).
+  \item \textbf{H100 Scaling \& Long-Context Agent SFT Evaluation (Section~\ref{sec:exp}):} Across a $5$-file H100 CUDA/Triton parity suite, $16\text{K}$--$64\text{K}$ synthetic scaling sweeps at $\rho=0.20$ against \texttt{torch.compile} dense \citep{ansel2024pytorch2}, $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT with factorial controls, real $32\text{K}$--$64\text{K}$ \textsc{SWE-smith} trajectory SFT (including a $4$-update $64\text{K}$ LoRA probe, $32\text{K}$ Full-FT, and $32\text{K}$ LoRA), and exact gradient-fidelity diagnostics, we map both \cdwb{}'s gains and its operational boundaries (including pinned host RAM, reserved VRAM, and the $32\text{K}$ LoRA non-separation regime).
+  \item \textbf{Library (Section~\ref{sec:api}):} We release \texttt{cdwb}, a reversible PyTorch/Triton wrapper supporting Qwen2, Qwen3, Llama-3, and Mistral across Full-FT, LoRA (\texttt{peft} or native), HuggingFace \texttt{Trainer}/TRL, and GRPO/verl policy hooks without modifying \texttt{model.state\_dict()}.
+\end{itemize}
+
+\section{Method: Causal Decision-Window Backpropagation}
+\label{sec:method}
+
+\subsection{Problem Setup and Exact Inactive-Token Support Isolation}
+\label{sec:method_theory}
+
+Consider an $L$-layer Pre-LN causal decoder-only Transformer processing an unpadded token sequence $x_{0:T-1}$ of length $T$. Let $h_\ell \in \R^{T \times D}$ denote the input hidden states to layer $\ell \in \{0, \dots, L-1\}$, with residual updates:
+\begin{align}
+  h_\ell^{\text{mid}} &= h_\ell + \mathrm{Attn}_\ell\!\left(\mathrm{LN}_{1,\ell}(h_\ell)\right), \label{eq:attn_res} \\
+  h_{\ell+1} &= h_\ell^{\text{mid}} + \mathrm{MLP}_\ell\!\left(\mathrm{LN}_{2,\ell}(h_\ell^{\text{mid}})\right), \label{eq:mlp_res}
+\end{align}
+where $\mathrm{LN}_{1,\ell}, \mathrm{LN}_{2,\ell}$, and $\mathrm{MLP}_\ell$ operate tokenwise (zero cross-token coupling), and $\mathrm{Attn}_\ell$ computes grouped-query causal scaled dot-product attention with queries $Q_\ell$, keys $K_\ell$, and values $V_\ell$ (including QK-RMSNorm and RoPE when present). The training objective $\LCE = \LCE(h_L[S])$ depends exclusively on the final hidden states at a supervised token subset $S \subseteq \{0, \dots, T-1\}$ (for standard causal LM with shifted \texttt{labels}, $S = \{t \in [0, T-2] : \text{labels}_{t+1} \neq -100\}$).
+
+For each layer $\ell$, let $U_\ell \subseteq \{0, \dots, T-1\}$ be a fixed active-token index set (treated as constant during backward) and $U_\ell^c = \{0, \dots, T-1\} \setminus U_\ell$ its inactive complement. Define the \emph{KV-detached attention operator} $\widetilde{\mathrm{Attn}}_\ell(\cdot; U_\ell)$ to evaluate identical forward values as $\mathrm{Attn}_\ell$, while applying stop-gradient $\sg(\cdot)$ to keys and values at inactive positions:
+\begin{equation}
+  \widetilde{K}_\ell[j] =
+  \begin{cases}
+    K_\ell[j], & j \in U_\ell, \\
+    \sg(K_\ell[j]), & j \in U_\ell^c,
+  \end{cases}
+  \qquad
+  \widetilde{V}_\ell[j] =
+  \begin{cases}
+    V_\ell[j], & j \in U_\ell, \\
+    \sg(V_\ell[j]), & j \in U_\ell^c.
+  \end{cases}
+  \label{eq:kv_detach}
+\end{equation}
+
+Replacing $\mathrm{Attn}_\ell$ with $\widetilde{\mathrm{Attn}}_\ell(\cdot; U_\ell)$ defines a \textbf{biased gradient estimator with exact support isolation}: gradients along detached inactive KV paths are deterministically removed rather than approximated unbiasedly, while the support of all surviving hidden-state gradients is isolated to $U_\ell$.
+
+\begin{proposition}[Inactive-Token Support Isolation via Top-Down Nesting]
+\label{prop:isolation}
+Let $\{U_\ell\}_{\ell=0}^{L-1}$ be any fixed family of active sets satisfying the top-down nesting condition
+\begin{equation}
+  S \subseteq U_{L-1} \subseteq U_{L-2} \subseteq \dots \subseteq U_0 \subseteq \{0, \dots, T-1\}.
+  \label{eq:nesting}
+\end{equation}
+Suppose every layer $\ell \in \{0,\dots,L-1\}$ replaces $\mathrm{Attn}_\ell$ with $\widetilde{\mathrm{Attn}}_\ell(\cdot; U_\ell)$ from \eqref{eq:kv_detach}, and $\LCE$ depends only on $h_L[S]$. Define the active query index set at layer $\ell$ as $I_\ell = U_{\ell+1}$ for $\ell < L-1$ and $I_{L-1} = S$. Then:
+\begin{enumerate}
+  \item \textbf{Forward Identity:} For every layer $\ell$, hidden states $h_\ell$ and scalar loss $\LCE$ are mathematically identical to the unmodified dense Transformer.
+  \item \textbf{Zero Inactive Gradients:} For every layer $\ell \in \{0, \dots, L-1\}$ and every inactive position $j \in U_\ell^c$,
+  \[
+    \frac{\partial \LCE}{\partial h_\ell[j]} = 0, \qquad
+    \frac{\partial \LCE}{\partial K_\ell[j]} = 0, \qquad
+    \frac{\partial \LCE}{\partial V_\ell[j]} = 0.
+  \]
+  \item \textbf{Shrinking Rectangular Query Domain:} At every layer $\ell$, the incoming output gradient $\partial \LCE / \partial O_\ell[t]$ vanishes for all $t \notin I_\ell$, where $I_\ell \subseteq U_\ell$. Consequently, $dQ_\ell$ is supported on $I_\ell$ (computed against all $T$ causal keys/values), and the accumulation domain for $(dK_\ell[U_\ell], dV_\ell[U_\ell])$ restricts to query-key pairs in $I_\ell \times U_\ell$ (while softmax normalizers and forward attention outputs still depend on all causal keys).
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Part~(1) follows immediately from $\sg(x) = x$ in the forward pass. We prove Parts~(2) and~(3) by backward induction on $\ell = L-1, L-2, \dots, 0$. Define $U_L := S$, so $I_\ell = U_{\ell+1}$ for all $\ell \in \{0,\dots,L-1\}$ and \eqref{eq:nesting} reads $U_L \subseteq U_{L-1} \subseteq \dots \subseteq U_0$.
+
+\emph{Base case / induction hypothesis:} At the output of layer $\ell$, suppose $\partial \LCE / \partial h_{\ell+1}[t] = 0$ for all $t \notin U_{\ell+1} = I_\ell$. For $\ell = L-1$, this holds directly because $\LCE$ depends only on $h_L[S] = h_L[U_L]$.
+
+\emph{MLP and post-attention residual:} In \eqref{eq:mlp_res}, both $\mathrm{LN}_{2,\ell}$ and $\mathrm{MLP}_\ell$ are tokenwise, so $\partial \LCE / \partial h_\ell^{\text{mid}}[t]$ can be non-zero only if $\partial \LCE / \partial h_{\ell+1}[t] \neq 0$, hence $\operatorname{supp}(\partial \LCE / \partial h_\ell^{\text{mid}}) \subseteq I_\ell$. By \eqref{eq:attn_res}, the output projection $O_\ell \mapsto \mathrm{Attn}_\ell$ is also tokenwise, so $\operatorname{supp}(\partial \LCE / \partial O_\ell) \subseteq I_\ell$. This establishes Part~(3).
+
+\emph{Attention backward:} In causal attention, output row $O_\ell[q]$ depends on query $Q_\ell[q]$ and keys/values $\{(\widetilde{K}_\ell[j], \widetilde{V}_\ell[j]) : j \le q\}$. Therefore:
+(a) $dQ_\ell[q]$ is non-zero only for $q \in \operatorname{supp}(\partial \LCE / \partial O_\ell) \subseteq I_\ell \subseteq U_\ell$;
+(b) by \eqref{eq:kv_detach}, $dK_\ell[j] = dV_\ell[j] = 0$ for all $j \in U_\ell^c$, while for $j \in U_\ell$ the sum over queries $\sum_{q \ge j} (\cdot)$ restricts to $q \in I_\ell$ because $\partial \LCE / \partial O_\ell[q] = 0$ for $q \notin I_\ell$.
+
+\emph{Input projections and residual:} Because $Q_\ell, K_\ell, V_\ell$ and $\mathrm{LN}_{1,\ell}$ are tokenwise projections of $h_\ell$, their gradient contributions into $h_\ell$ are supported on $\operatorname{supp}(dQ_\ell) \cup \operatorname{supp}(dK_\ell) \cup \operatorname{supp}(dV_\ell) \subseteq I_\ell \cup U_\ell = U_\ell$ (using $I_\ell = U_{\ell+1} \subseteq U_\ell$). Adding the identity residual path $\partial \LCE / \partial h_\ell^{\text{mid}}$ (supported on $I_\ell \subseteq U_\ell$) gives $\operatorname{supp}(\partial \LCE / \partial h_\ell) \subseteq U_\ell$, i.e., $\partial \LCE / \partial h_\ell[j] = 0$ for all $j \in U_\ell^c$. This completes the induction.
+\end{proof}
+
+\begin{remark}[Scope of Support Isolation and Numerical Approximations]
+Proposition~\ref{prop:isolation} holds for \emph{any} nested family satisfying \eqref{eq:nesting}, including flat shared sets ($U_0 = \dots = U_{L-1}$) and trivial prefix stop-gradient ($U_\ell = S$). Zero inactive-token gradient isolation is therefore a structural property of the modified backward graph rather than a guarantee of fidelity to dense parameter gradients---which depends on the selector (Section~\ref{sec:method_cone}) and is measured empirically in Section~\ref{sec:exp_grad}. Conversely, if a layer-adaptive scheme violates \eqref{eq:nesting}---for instance, a bottom-up schedule ($U_0 \subset U_{L-1}$) or unconstrained per-layer top-$k$---then a token $t \in U_{\ell+1} \setminus U_\ell$ can carry non-zero $\partial \LCE / \partial h_{\ell+1}[t]$ through the identity residual stream $h_{\ell+1} = h_\ell + \dots$ into $h_\ell[t]$ even though $t \in U_\ell^c$. Skipping activation storage on $U_\ell^c$ then either silently drops that gradient or forces dense residual storage. Finally, when \texttt{kv\_storage="resident\_fp8"} is enabled, $dQ_\ell[I_\ell]$ is computed against FP8-quantized $(K_\ell, V_\ell)$, introducing an additional low-precision numerical approximation during backward.
+\end{remark}
+
+\subsection{One-Hop Attention-Guided Nested Causal Cone Allocation}
+\label{sec:method_cone}
+
+Given a target mean active-token budget $\rho \in (0, 1]$ (with $\rho \ge |S|/T$), we seek a nested cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ satisfying $\frac{1}{L}\sum_{\ell=0}^{L-1}|U_\ell| \le \mathrm{round}(\rho T)$ that prioritizes high-attention predecessors of $S$.
+
+\paragraph{One-hop attention-mass scoring.}
+For each layer $\ell \in \{0, \dots, L-1\}$ and every causal predecessor token $j \le \max(S)$, we score the head-averaged one-hop incoming attention mass from the original supervised queries $S$:
+\begin{equation}
+  m_\ell(j) = \frac{1}{H_q} \sum_{h=1}^{H_q} \sum_{q \in S,\; q \ge j} A_{\ell, h}(q, j),
+  \qquad
+  p_\ell(j) = \frac{m_\ell(j)}{\max\!\left(\sum_{j'=0}^{T-1} m_\ell(j'),\, \epsilon\right)},
+  \label{eq:attn_mass}
+\end{equation}
+where $A_{\ell, h}(q, j) = \exp\!\left(s\, Q_{\ell,h}[q]^\top K_{\ell, g(h)}[j] - \mathrm{LSE}_{\ell, h}[q]\right)$ is the causal softmax attention probability ($s = d_h^{-1/2}$, $g(h)$ maps query head $h$ to its GQA KV head). Note that \eqref{eq:attn_mass} queries $S$ directly at every layer rather than recursively querying newly selected predecessors, and attention weight alone is a heuristic proxy for gradient magnitude (high attention mass can coexist with small output gradients). Reusing $\mathrm{LSE}_\ell[S]$ avoids a second softmax normalization pass on the fused SDPA path, while evaluating the $Q[S] K^\top$ dot products costs $O(H_q |S| T d_h)$ FLOPs per layer and retains $O(LT)$ scalar scores. We weight layers by reverse-depth priority $w_\ell \propto ((\ell + 1)/L)^p$ (default $p = 1.0$, normalized to $\sum_\ell w_\ell = 1$), prioritizing upper layers closer to the loss.
+
+\paragraph{Monotone prefix formulation and LP-greedy heuristic allocator.}
+Every candidate token $c \in \mathcal{C} = \{j \in [0, \max(S)] : j \notin S\}$ must be active on a contiguous prefix of layers $\{0, 1, \dots, e(c)-1\}$ for some integer cutoff height $e(c) \in \{0, \dots, L\}$:
+\[
+  c \in U_\ell \iff \ell < e(c).
+\]
+This parametrization is in bijection with all nested families satisfying \eqref{eq:nesting}, and reduces cone allocation to the multiple-choice knapsack integer program over $e \in \{0, \dots, L\}^{|\mathcal{C}|}$ under slot budget $B_{\text{rem}} = L\cdot\max(0, \mathrm{round}(\rho T) - |S|)$:
+\begin{equation}
+  \max_{e \in \{0,\dots,L\}^{|\mathcal{C}|}} \; \sum_{c \in \mathcal{C}} \sum_{\ell=0}^{e(c)-1} w_\ell \, p_\ell(c)
+  \quad \text{s.t.} \quad \sum_{c \in \mathcal{C}} e(c) \le B_{\text{rem}}.
+  \label{eq:cone_opt}
+\end{equation}
+Because $w_\ell p_\ell(c)$ need not be monotone decreasing in $\ell$ (an anchor token may receive strong attention only in middle or upper layers, requiring activation across all layers $0 \dots \ell$ below it), naive layer-by-layer greedy selection can stall. Instead, \texttt{build\_nested\_causal\_cone} applies the standard multiple-choice knapsack LP-relaxation greedy heuristic: it computes the upper concave hull of the cumulative score curve $P_c(k) = \sum_{\ell=0}^{k-1} w_\ell p_\ell(c)$ for each candidate $c \in \mathcal{C}$, extracts all positive-cost hull segments $(k_{\text{prev}} \to k_{\text{next}})$ with average marginal slope $(P_c(k_{\text{next}}) - P_c(k_{\text{prev}})) / (k_{\text{next}} - k_{\text{prev}})$, sorts segments globally in descending slope order, and packs them greedily up to $B_{\text{rem}}$ (followed by a brief discrete remainder pass). This heuristic is optimal for the LP relaxation on concave hulls but not guaranteed optimal for the discrete integer program (e.g., on two slots with candidate gains $(6,0)$ and $(0,10)$, slope-greedy takes $6$ and misses $10$). It runs in $O(L^2 |\mathcal{C}| + (L|\mathcal{C}|)\log(L|\mathcal{C}|))$ on CPU---taking $39\,\mathrm{ms}$/sequence at $T \approx 10\text{K}$---while producing cones that stay compact around $S$ in top layers ($|U_{L-1}| \approx |S|$) and widen in lower layers to cover predecessors needed by upper-layer active tokens.
+
+\subsection{Single-Pass Online Harvesting, Packed-$U$ Checkpointing, and Sparse-KV Kernels}
+\label{sec:method_sys}
+
+Proposition~\ref{prop:isolation} ensures that at layer $\ell$, backward activations outside $U_\ell$ carry zero gradient: layer norms, $Q/K/V/O$ projections, RoPE, QK-Norm, and SwiGLU MLPs need only rematerialize and differentiate over the packed active slices $U_\ell$ (and $I_\ell = U_{\ell+1}$ for post-attention projections and MLP). Only the attention backward for $dQ_\ell[I_\ell]$ requires read-only access to the full key/value tensors $(K_\ell, V_\ell)$ across all $T$ positions. \cdwb{} implements this with four systems components (Algorithm~\ref{alg:cdwb}).
+
+\begin{algorithm}[t]
+\caption{\cdwb{} Forward \& 4-Phase Packed-$U$ Backward (Online vs.\ Known-Mask Modes)}
+\label{alg:cdwb}
+\begin{algorithmic}[1]
+\Require Input $x_{0:T-1}$, supervised set $S$, budget $\rho$, mode $\in \{\texttt{online}, \texttt{known\_mask}\}$, KV storage $\in \{\texttt{stream\_cpu}, \texttt{resident\_fp8}, \texttt{exact}\}$, flag \texttt{recompute\_o}
+\State \textbf{Forward pass (under \texttt{torch.no\_grad()})}
+\For{$\ell = 0, \dots, L-1$}
+  \State Compute dense $(Q_\ell, K_\ell, V_\ell)$ with fused RMSNorm + RoPE; run fused dense SDPA $\to (O_\ell, \mathrm{LSE}_\ell)$
+  \If{\texttt{online}}
+    \State \textbf{Harvest:} $m_\ell \gets \texttt{cdwb\_harvest\_anchors}(Q_\ell[S], K_\ell, \mathrm{LSE}_\ell[S], S)$ \Comment{$O(H_q|S|Td_h)$ FLOPs, $O(T)$ scores}
+    \State Stage full-length $(h_\ell, K_\ell, V_\ell)$ (and $O_\ell$ unless \texttt{recompute\_o}) to pinned host RAM via \texttt{CDWBStreamPrefetcher}; retain $\mathrm{LSE}_\ell$ on device (unless \texttt{recompute\_o})
+  \Else \Comment{Known/cached mask $\{U_\ell\}$ already available}
+    \State Save packed $h_\ell[U_\ell]$ (and $O_\ell[I_\ell], \mathrm{LSE}_\ell[I_\ell]$ unless \texttt{recompute\_o}); stage inactive $(K_\ell[U_\ell^c], V_\ell[U_\ell^c])$ (host or FP8)
+  \EndIf
+  \State Free transient $(Q_\ell, K_\ell, V_\ell)$; compute $h_\ell^{\text{mid}} = h_\ell + W_O O_\ell$ and chunked MLP ($C_{\text{fwd}}=8192$) $\to h_{\ell+1}$
+\EndFor
+\If{\texttt{online}}
+  \State \textbf{Finalize fixed cone:} $\{U_\ell\}_{\ell=0}^{L-1} \gets \texttt{build\_nested\_causal\_cone}(\{m_\ell\}, S, \rho)$; set $I_\ell \gets U_{\ell+1}$ ($I_{L-1} \gets S$)
+\EndIf
+\State Compute chunked selective linear CE loss $\LCE(h_L[S])$ on $S$ only \Comment{avoids $[1,T,V]$ logits}
+\State \textbf{Backward pass} (fixed $\{U_\ell, I_\ell\}$; initialized with $g_L \gets \partial \LCE / \partial h_L[S]$ supported on $I_{L-1} = S$)
+\For{$\ell = L-1, \dots, 0$}
+  \State Prefetch layer $\ell-1$ asynchronously; obtain $h_\ell[U_\ell]$ (sliced if \texttt{online}) and full $(K_\ell, V_\ell)$ (dequantized if \texttt{resident\_fp8})
+  \State \textbf{Phase 1 (QKV remat on $U_\ell$):} Recompute $Q_\ell[I_\ell], K_\ell[U_\ell], V_\ell[U_\ell]$ with autograd enabled
+  \If{\texttt{recompute\_o}}
+    \State $(O_\ell[I_\ell], \mathrm{LSE}_\ell[I_\ell]) \gets \texttt{cdwb\_flash\_fwd\_active}(Q_\ell[I_\ell], K_\ell, V_\ell, I_\ell)$ \Comment{$O(|I_\ell|T)$}
+  \EndIf
+  \State \textbf{Phase 2 (Post-attn/MLP bwd on $I_\ell$):} Remat $h_\ell^{\text{mid}}[I_\ell]$ + MLP$[I_\ell]$; backprop $g_{\ell+1}[I_\ell] \to (dO_\ell[I_\ell], g_\ell^{\text{res}}[I_\ell])$
+  \State \textbf{Phase 3 (Triton sparse-KV bwd):}
+  \State \quad $dQ_\ell[I_\ell] \gets \texttt{cdwb\_flash\_bwd\_dq}(Q_\ell[I_\ell], K_\ell, V_\ell, O_\ell[I_\ell], dO_\ell[I_\ell], \mathrm{LSE}_\ell[I_\ell], I_\ell)$ \Comment{$O(|I_\ell|T)$, full KV read}
+  \State \quad $dK_\ell[U_\ell], dV_\ell[U_\ell] \gets \texttt{cdwb\_flash\_bwd\_dkv}(Q_\ell[I_\ell], K_\ell[U_\ell], V_\ell[U_\ell], O_\ell[I_\ell], dO_\ell[I_\ell], \mathrm{LSE}_\ell[I_\ell], I_\ell, U_\ell)$ \Comment{$O(|I_\ell|\,|U_\ell|)$}
+  \State \textbf{Phase 4 (Input proj bwd on $U_\ell$):} Backprop $(dQ_\ell[I_\ell], dK_\ell[U_\ell], dV_\ell[U_\ell])$ through RoPE/QK-Norm/QKV/LN$_1$; accumulate $g_\ell[U_\ell]$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{1. Harvesting during an existing forward pass.}
+A naive two-pass implementation runs a separate \texttt{no\_grad} backbone forward to collect attention mass before the training forward, adding $30\%$--$40\%$ wall-clock overhead on single-epoch runs. In \cdwb{}'s single-pass online mode (\texttt{online\_mode=True}), each layer executes a tiled Triton kernel \texttt{cdwb\_harvest\_anchors} on the post-RoPE $(Q_\ell[S], K_\ell, \mathrm{LSE}_\ell[S])$ already in HBM during the single training forward, reusing the $\mathrm{LSE}_\ell$ returned by PyTorch's fused SDPA kernel without retaining $Q/K$ across layers for scoring. Because $\{U_\ell\}$ is finalized only after layer $L-1$, online mode must asynchronously stage full-length $(h_\ell, K_\ell, V_\ell)$ (and $O_\ell$ unless \texttt{recompute\_o\_active=True}) to pinned host RAM while retaining $\mathrm{LSE}_\ell$ on device in the ordinary asynchronous path; once a mask is known (e.g., cached from epoch $0$ via \texttt{cache\_masks=True} in multi-epoch SFT), forward packs $h_\ell[U_\ell]$ directly and stages only inactive $(K_\ell[U_\ell^c], V_\ell[U_\ell^c])$. For on-policy RL (GRPO/PPO), \texttt{harvest\_during\_scoring\_pass} harvests one-hop scores inside the mandatory \texttt{old\_log\_probs} scoring pass with bitwise-identical \texttt{old\_log\_probs} and entropy, adding measured overhead of $+35.29\,\mathrm{ms}$ at $16\text{K}$ and $+108.68\,\mathrm{ms}$ at $32\text{K}$ on \texttt{Qwen/Qwen3-8B} ($\rho=0.20$).
+
+\paragraph{2. Layer-level packed-$U$ checkpointing, forward MLP chunking, and selective linear CE.}
+Standard HuggingFace activation checkpointing saves full $[1, T, D]$ layer inputs and recomputes dense $O(T^2)$ attention and $O(T D_{\text{ff}})$ SwiGLU MLPs across all $T$ tokens during backward. \cdwb{}'s \texttt{CDWBUCheckpointHFLayerFn} instead runs the forward pass under \texttt{torch.no\_grad()} with token-chunked SwiGLU MLPs (\texttt{fwd\_chunk\_size=8192}) and fused Triton RMSNorm/RoPE/SwiGLU, preventing transient $[1, T, D_{\text{ff}}]$ VRAM spikes at $64\text{K}$. During backward, each layer rematerializes and differentiates norms, $Q/K/V$ projections, and RoPE on $U_\ell$, and $O$-projection + SwiGLU MLP on the smaller query slice $I_\ell = U_{\ell+1}$. At the language-modeling head, \texttt{cdwb\_selective\_ce\_loss} projects \texttt{lm\_head} on $h_L[S]$ in chunks (default $512$ or $1024$), avoiding $[1, T, V]$ FP32 logit spikes ($V = 151{,}936$ on Qwen3).
+
+\paragraph{3. Rectangular Triton sparse-KV backward and \texttt{recompute\_o\_active}.}
+We implement two custom Triton \citep{tillet2019triton} kernels (with PyTorch float32 reference implementations for parity testing) supporting grouped-query attention (GQA):
+\begin{itemize}
+  \item \texttt{cdwb\_flash\_bwd\_dq}: computes $dQ_\ell[I_\ell]$ by tiling active queries $q \in I_\ell$ against all causal keys/values $j \le q$ in $O(|I_\ell| T)$ time, skipping $q \notin I_\ell$.
+  \item \texttt{cdwb\_flash\_bwd\_dkv}: accepts distinct query and key index sets $(I_\ell, U_\ell)$ without padding them to equal lengths, computing $(dK_\ell[U_\ell], dV_\ell[U_\ell])$ over causal pairs $U_\ell[j] \le I_\ell[i]$ in $O(|I_\ell|\,|U_\ell|)$ time. Because $|I_\ell| = |U_{\ell+1}| \le |U_\ell|$, upper layers where $|U_\ell| \approx |S|$ reduce key/value backward cost by $\sim (|S|/T)^{-2}$.
+\end{itemize}
+Inactive keys/values are stored in one of three modes: \texttt{exact} (full BF16/FP16 on GPU), \texttt{resident\_fp8} (per-row \texttt{float8\_e4m3fn} quantization via fused Triton kernels), or \texttt{stream\_cpu} (asynchronous double-buffered pinned host offload via \texttt{CDWBStreamPrefetcher} that overlaps PCIe transfers with GPU compute and auto-prefetches layer $\ell - 1$ during layer $\ell$'s backward). Enabling \texttt{recompute\_o\_active=True} omits storing/offloading $(O_\ell, \mathrm{LSE}_\ell)$---cutting single-pass online host staging by $40\%$ (from $22.50 / 45.00\,\mathrm{GiB}$ down to $13.50 / 27.00\,\mathrm{GiB}$ at $32\text{K}/64\text{K}$)---and recomputes $(O_\ell[I_\ell], \mathrm{LSE}_\ell[I_\ell])$ in backward via an active-query Triton forward kernel \texttt{cdwb\_flash\_fwd\_active} in $O(|I_\ell| T)$.
+
+\paragraph{4. BF16 Full-FT optimizer precision (\texttt{\_FP32MasterAdamW}).}
+During $32\text{K}$ Full-FT development on \texttt{Qwen/Qwen3-4B} (peak learning rate $2\times 10^{-5}$, warmup step-$1$ learning rate $10^{-5}$), pure-BF16 \texttt{AdamW} stalled because small AdamW updates rounded back to the previous BF16 weight (half-ULP $\approx 1.2 \times 10^{-4}$ at weight scale $\sim 0.05$). Maintaining FP32 master weights in \texttt{\_FP32MasterAdamW} ($10\,\mathrm{B/param}$ total optimizer state: $4\,\mathrm{B}$ FP32 master weight, $2\,\mathrm{B}$ BF16 first moment \texttt{exp\_avg}, and $4\,\mathrm{B}$ FP32 second moment \texttt{exp\_avg\_sq}) restores convergence for both dense and \cdwb{} Full-FT without altering model forward/backward precision.
+
+\subsection{Library Design}
+\label{sec:api}
+
+\cdwb{} provides a reversible high-level wrapper (\texttt{cdwb/api.py}) as well as the direct single-pass streaming context (\texttt{CDWBPackedContext} in \texttt{cdwb/hf\_patch.py}):
+\begin{verbatim}
+# Basic drop-in API (defaults: resident_fp8 + separate selector; optional mask cache)
+model = enable_cdwb(model, CDWBConfig(budget_ratio=0.20, kv_storage="stream_cpu"))
+loss = model(input_ids=input_ids, labels=labels).loss
+loss.backward()
+disable_cdwb(model); model.save_pretrained("./exported-dense-model")
+
+# Single-pass online harvesting + pinned host streaming (used in Table 1 online rows)
+with CDWBPackedContext(model, pos_s=pos_s, kv_storage="stream_cpu",
+                       u_checkpointing=True, online_select_ratio=0.20):
+    h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
+    loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s, chunk_size=1024)
+    loss.backward()
+\end{verbatim}
+All wrapper runtime state is held externally in a \texttt{WeakKeyDictionary} keyed by the model instance, adding zero submodules, parameters, or buffers to \texttt{model.state\_dict()}. Supported architectures (Qwen2, Qwen3 with QK-Norm, Llama-3, Mistral with \texttt{sliding\_window=None} and \texttt{attention\_dropout=0.0}) are validated by \texttt{inspect\_model\_for\_cdwb}, covering Full-FT, native \texttt{cdwb.lora}, and HuggingFace \texttt{peft} LoRA. The wrapper automatically falls back to standard dense execution under \texttt{torch.no\_grad()}, \texttt{model.generate()}, KV-cached decoding, short sequences ($T < \texttt{min\_seq\_len} = 2048$), high supervision ($|S|/T > 0.45$), or padded/multi-batch inputs when configured. Ecosystem integrations include \texttt{wrap\_hf\_trainer} / \texttt{CDWBTrainerMixin} for HuggingFace \texttt{Trainer} and TRL \texttt{SFTTrainer}, and \texttt{CDWBRLHook} / \texttt{cdwb\_policy\_backward\_context} for GRPO/PPO/verl policy backward.
+
+\section{Experiments}
+\label{sec:exp}
+
+All throughput, memory, and agent-trajectory SFT experiments are evaluated on NVIDIA H100 $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) HBM3 GPUs (PyTorch 2.15, Triton 3.9, BF16 compute; three seed-$42$ factorial controls noted explicitly in Section~\ref{sec:exp_swebench} ran on NVIDIA H200 $141\,\mathrm{GB}$), and exact hook-reference gradient-fidelity diagnostics are evaluated on NVIDIA A100 $80\,\mathrm{GB}$ GPUs. Quantitative metrics are computed from archived JSON logs under \texttt{results/modal\_verified/}. All GPU and host memory figures in tables are reported in exact binary $\mathrm{GiB}$ ($\mathrm{bytes}/1024^3$).
+
+\subsection{CUDA/Triton Parity and $16\text{K}$--$64\text{K}$ Scaling vs.\ \texttt{torch.compile} Dense}
+\label{sec:exp_scaling}
+
+\paragraph{Parity verification.}
+Before benchmarking, we ran the $5$-file CUDA/Triton parity and integration test suite (\texttt{test\_perf\_32k.py}, \texttt{test\_kernels\_and\_packed\_ops.py}, \texttt{test\_hf\_patch.py}, \texttt{test\_dropin\_api.py}, \texttt{test\_traj\_data.py}) on an H100 $80\,\mathrm{GB}$ GPU; the archived summary (\texttt{stage\_a\_parity\_summary.json}) logs \texttt{returncode=0} and \texttt{wall\_sec=104.85s} (individual per-test breakdowns are not stored in that JSON). The suite checks forward identity, backward gradient parity against PyTorch float32 references (covering GQA, QK-Norm, rectangular \texttt{dkv}, \texttt{recompute\_o\_active}, and \texttt{online\_mode}), and zero inactive-token gradient leakage.
+
+\paragraph{$16\text{K}$ / $32\text{K}$ / $64\text{K}$ synthetic microbenchmark protocol.}
+We benchmark \texttt{Qwen/Qwen3-8B} ($L=36$, $D=4096$, $H_q=32$, $H_{kv}=8$, $V=151{,}936$, BF16) in Full-FT (\textbf{forward+backward only, without optimizer state}; $\approx 30.5\,\mathrm{GiB}$ static weights + grads) and LoRA $r=32$ ($\approx 15.6\,\mathrm{GiB}$ static base + FP32 adapters) on random token IDs at $T \in \{16{,}384,\, 32{,}768,\, 65{,}536\}$, batch size $1$, a $6$-turn scattered synthetic supervision mask ($|S|/T = 8\%$), selective chunked cross-entropy (\texttt{chunk=1024}), and \texttt{fwd\_chunk\_size=8192}. Importantly, Full-FT on $8\text{B}$ parameters with \texttt{\_FP32MasterAdamW} ($\approx 10\,\mathrm{B/param}$) would add $\approx 76\,\mathrm{GiB}$ of optimizer state and cannot fit on a single $80\,\mathrm{GB}$ GPU without sharding or optimizer offloading; our Full-FT sweep isolates forward+backward compute and activation memory. Both dense and \cdwb{} use chunked selective CE; dense uses PyTorch SDPA (\texttt{hf\_attn\_implementation="sdpa"}, \texttt{use\_liger=False}), whereas \cdwb{} also fuses RMSNorm, RoPE, and SwiGLU in Triton (no $\rho=1.0$ \cdwb{} row was timed to separate fusion from sparsity). Furthermore, the non-online rows (\texttt{cdwb\_nested\_u\_ckpt\_stream}, \texttt{cdwb\_u\_ckpt\_stream}) use a \emph{supplied linearly ramped synthetic cone} constructed before timing; they measure execution with a known mask rather than amortizing epoch-$0$ attention harvesting. We headline $\rho=0.20$ (matching all quality experiments in Sections~\ref{sec:exp_stage_b}--\ref{sec:exp_grad}) and report $\rho=0.10$ separately as having no quality evaluation. Table~\ref{tab:scaling} reports median step latency over $4$ timed iterations (after $1$ warmup), exact binary peak allocated GPU VRAM, and pinned host RAM staging; Figure~\ref{fig:scaling} plots Full-FT speedups and binary $\mathrm{GiB}$ memory directly from the same JSON.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{$16\text{K}$--$64\text{K}$ synthetic forward+backward scaling on NVIDIA H100 $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$)} (\texttt{Qwen/Qwen3-8B}, BF16, $|S|/T=8\%$, chunked CE $1024$, median of $4$ timed iterations; \textbf{no optimizer state} in Full-FT). Speedups at $16\text{K}$ are relative to the fastest $16\text{K}$ dense baseline (\texttt{dense\_partial\_ckpt\_50\_compiled}: $1{,}786.9\,\mathrm{ms}$ Full-FT, $1{,}627.3\,\mathrm{ms}$ LoRA); speedups at $32\text{K}$ and $64\text{K}$ are relative to \texttt{dense\_full\_ckpt\_compiled} (fastest surviving dense baseline). GPU peak and pinned host offload are exact binary $\mathrm{GiB}$ ($\mathrm{MB}_{\text{dec}}\times 10^6/1024^3$). Non-online rows use a supplied synthetic mask.}
+\label{tab:scaling}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Mode} & \textbf{$T = 16{,}384$} & \textbf{$T = 32{,}768$} & \textbf{$T = 65{,}536$} & \textbf{Pinned Host (GiB)} \\
+ & ms (spd vs.\ best) $|$ GPU & ms (spd vs.\ best) $|$ GPU & ms (spd vs.\ best) $|$ GPU & ($16\text{K} / 32\text{K} / 64\text{K}$) \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Full Fine-Tuning Forward+Backward Only (\texttt{Qwen/Qwen3-8B}, BF16; $\approx 30.5\,\mathrm{GiB}$ static weights+grads; no optimizer state)}} \\
+\midrule
+\texttt{dense\_nockpt} / \texttt{dense\_partial\_ckpt\_50} & OOM ($78.32 / 78.33\,\mathrm{GiB}$) & OOM ($77.99 / 77.92\,\mathrm{GiB}$) & OOM ($78.04 / 77.86\,\mathrm{GiB}$) & $0 / 0 / 0$ \\
+\texttt{dense\_partial\_ckpt\_50\_compiled} & $1{,}786.9$ ($1.00\times$) $|$ $63.63$ & OOM ($77.81\,\mathrm{GiB}$) & OOM ($78.07\,\mathrm{GiB}$) & $0 / 0 / 0$ \\
+\texttt{dense\_full\_ckpt} (eager) & $2{,}536.7$ ($0.70\times$) $|$ $33.51$ & $6{,}317.2$ ($0.82\times$) $|$ $37.93$ & $17{,}416.0$ ($0.87\times$) $|$ $51.69$ & $0 / 0 / 0$ \\
+\texttt{dense\_full\_ckpt\_compiled} & $1{,}977.7$ ($0.90\times$) $|$ $32.48$ & $5{,}184.8$ ($1.00\times$) $|$ $35.96$ & $15{,}230.2$ ($1.00\times$) $|$ $47.84$ & $0 / 0 / 0$ \\
+\midrule
+\texttt{cdwb\_online\_nested\_u\_ckpt\_stream} ($\rho=0.20$, 1-pass) & $1{,}079.0$ ($1.66\times$) $|$ $31.06$ & \bmath{$2{,}484.3$ ($2.09\times$)} $|$ $32.15$ & \bmath{$6{,}477.5$ ($2.35\times$)} $|$ $35.41$ & $11.25 / 22.50 / 45.00$ \\
+\texttt{cdwb\_online\_nested\_...\_recomp\_o} ($\rho=0.20$, 1-pass) & $1{,}157.1$ ($1.54\times$) $|$ $31.06$ & $2{,}555.3$ ($2.03\times$) $|$ $32.09$ & $7{,}090.3$ ($2.15\times$) $|$ $35.55$ & $6.75 / 13.50 / 27.00$ \\
+\texttt{cdwb\_nested\_u\_ckpt\_stream} (supplied mask, $\rho=0.20$) & $1{,}035.6$ ($1.73\times$) $|$ $31.05$ & $2{,}328.6$ ($2.23\times$) $|$ $32.01$ & $6{,}201.6$ ($2.46\times$) $|$ $34.85$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_nested\_...\_recomp\_o} (supplied mask, $\rho=0.20$) & $1{,}027.9$ ($1.74\times$) $|$ $31.05$ & $2{,}577.0$ ($2.01\times$) $|$ $32.94$ & $6{,}934.4$ ($2.20\times$) $|$ $36.80$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_u\_ckpt\_stream} (flat-$U$, supplied, $\rho=0.20$) & $1{,}046.0$ ($1.71\times$) $|$ $31.04$ & $2{,}301.4$ ($2.25\times$) $|$ $31.57$ & $6{,}179.3$ ($2.46\times$) $|$ $33.12$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_online\_nested\_u\_ckpt\_stream} ($\rho=0.10$, no quality eval) & $913.7$ ($1.96\times$) $|$ $31.05$ & $1{,}972.5$ ($2.63\times$) $|$ $31.60$ & $5{,}368.6$ ($2.84\times$) $|$ $33.96$ & $11.25 / 22.50 / 45.00$ \\
+\texttt{cdwb\_online\_nested\_...\_recomp\_o} ($\rho=0.10$, no quality eval) & $896.3$ ($1.99\times$) $|$ $31.05$ & $2{,}050.4$ ($2.53\times$) $|$ $31.60$ & $5{,}662.1$ ($2.69\times$) $|$ $33.40$ & $6.75 / 13.50 / 27.00$ \\
+\texttt{cdwb\_nested\_u\_ckpt\_stream} (supplied, $\rho=0.10$, no qual.) & $789.8$ ($2.26\times$) $|$ $31.05$ & $1{,}861.2$ ($2.79\times$) $|$ $31.58$ & $4{,}947.6$ ($3.08\times$) $|$ $32.65$ & $2.03 / 4.05 / 8.10$ \\
+\texttt{cdwb\_u\_ckpt\_stream} (flat-$U$, supplied, $\rho=0.10$, no qual.) & $771.2$ ($2.32\times$) $|$ $31.04$ & $1{,}853.5$ ($2.80\times$) $|$ $31.57$ & $4{,}913.6$ ($3.10\times$) $|$ $32.62$ & $2.03 / 4.05 / 8.10$ \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{LoRA $r=32$ Forward+Backward (\texttt{Qwen/Qwen3-8B}, BF16 base + FP32 adapters; $\approx 15.6\,\mathrm{GiB}$ static base+adapters)}} \\
+\midrule
+\texttt{dense\_nockpt} & OOM ($78.21\,\mathrm{GiB}$) & OOM ($77.67\,\mathrm{GiB}$) & OOM ($77.87\,\mathrm{GiB}$) & $0 / 0 / 0$ \\
+\texttt{dense\_partial\_ckpt\_50\_compiled} & $1{,}627.3$ ($1.00\times$) $|$ $58.48$ & OOM ($77.63\,\mathrm{GiB}$) & OOM ($78.16\,\mathrm{GiB}$) & $0 / 0 / 0$ \\
+\texttt{dense\_full\_ckpt} (eager) & $2{,}610.7$ ($0.62\times$) $|$ $24.23$ & $6{,}456.3$ ($0.76\times$) $|$ $32.87$ & $17{,}719.1$ ($0.83\times$) $|$ $50.16$ & $0 / 0 / 0$ \\
+\texttt{dense\_full\_ckpt\_compiled} & $1{,}836.3$ ($0.89\times$) $|$ $25.73$ & $4{,}909.6$ ($1.00\times$) $|$ $35.87$ & $14{,}625.5$ ($1.00\times$) $|$ $56.16$ & $0 / 0 / 0$ \\
+\midrule
+\texttt{cdwb\_online\_nested\_u\_ckpt\_stream} ($\rho=0.20$, 1-pass) & $1{,}196.4$ ($1.36\times$) $|$ $18.22$ & \bmath{$2{,}689.1$ ($1.83\times$)} $|$ $19.36$ & \bmath{$7{,}020.3$ ($2.08\times$)} $|$ $22.89$ & $11.25 / 22.50 / 45.00$ \\
+\texttt{cdwb\_online\_nested\_...\_recomp\_o} ($\rho=0.20$, 1-pass) & $1{,}236.1$ ($1.32\times$) $|$ $18.14$ & $3{,}045.2$ ($1.61\times$) $|$ $19.34$ & $7{,}574.6$ ($1.93\times$) $|$ $22.88$ & $6.75 / 13.50 / 27.00$ \\
+\texttt{cdwb\_nested\_u\_ckpt\_stream} (supplied mask, $\rho=0.20$) & $1{,}113.8$ ($1.46\times$) $|$ $19.93$ & $2{,}595.4$ ($1.89\times$) $|$ $22.63$ & $6{,}579.8$ ($2.22\times$) $|$ $26.78$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_nested\_...\_recomp\_o} (supplied mask, $\rho=0.20$) & $1{,}180.1$ ($1.38\times$) $|$ $19.04$ & $2{,}741.5$ ($1.79\times$) $|$ $20.86$ & $7{,}331.4$ ($1.99\times$) $|$ $23.88$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_u\_ckpt\_stream} (flat-$U$, supplied, $\rho=0.20$) & $1{,}082.5$ ($1.50\times$) $|$ $19.97$ & $2{,}491.9$ ($1.97\times$) $|$ $22.70$ & $6{,}543.6$ ($2.24\times$) $|$ $27.01$ & $1.80 / 3.60 / 7.20$ \\
+\texttt{cdwb\_online\_nested\_u\_ckpt\_stream} ($\rho=0.10$, no quality eval) & $1{,}196.9$ ($1.36\times$) $|$ $18.22$ & $2{,}594.4$ ($1.89\times$) $|$ $19.20$ & $6{,}443.8$ ($2.27\times$) $|$ $21.42$ & $11.25 / 22.50 / 45.00$ \\
+\texttt{cdwb\_online\_nested\_...\_recomp\_o} ($\rho=0.10$, no quality eval) & $1{,}009.8$ ($1.61\times$) $|$ $18.14$ & $2{,}339.5$ ($2.10\times$) $|$ $19.06$ & $6{,}184.7$ ($2.36\times$) $|$ $20.90$ & $6.75 / 13.50 / 27.00$ \\
+\texttt{cdwb\_nested\_u\_ckpt\_stream} (supplied, $\rho=0.10$, no qual.) & $939.4$ ($1.73\times$) $|$ $19.04$ & $2{,}261.5$ ($2.17\times$) $|$ $20.86$ & $5{,}409.4$ ($2.70\times$) $|$ $23.24$ & $2.03 / 4.05 / 8.10$ \\
+\texttt{cdwb\_u\_ckpt\_stream} (flat-$U$, supplied, $\rho=0.10$, no qual.) & $878.6$ ($1.85\times$) $|$ $19.04$ & $2{,}093.8$ ($2.34\times$) $|$ $20.86$ & $5{,}348.0$ ($2.73\times$) $|$ $23.24$ & $2.03 / 4.05 / 8.10$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/scaling_32k_64k_fullft_h100.png}
+  \caption{\textbf{Synthetic Full-FT forward+backward scaling on NVIDIA H100 $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$)} (\texttt{Qwen/Qwen3-8B}, BF16, $|S|/T=8\%$, no optimizer state). (a) Forward+backward speedup relative to \texttt{dense\_full\_ckpt\_compiled}, with the $16\text{K}$ \texttt{dense\_partial\_ckpt\_50\_compiled} comparator annotated; (b) peak allocated GPU VRAM in exact binary $\mathrm{GiB}$ at $\rho=0.20$, noting pinned host RAM offload and showing all uncheckpointed and $50\%$-checkpointed dense modes OOMing at $32\text{K}$ and $64\text{K}$.}
+  \label{fig:scaling}
+\end{figure}
+
+\paragraph{Key scaling findings.}
+First, at $32\text{K}$ and $64\text{K}$, every tested uncheckpointed and $50\%$-checkpointed dense configuration (\texttt{dense\_nockpt}, \texttt{dense\_partial\_ckpt\_50}, \texttt{dense\_partial\_ckpt\_50\_compiled}) OOMs on the $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) H100. At our quality-evaluated budget $\rho=0.20$, single-pass online \cdwb{} achieves \bmath{$2.09\times$--$2.35\times$} Full-FT (without optimizer state) and \bmath{$1.83\times$--$2.08\times$} LoRA speedups at $32\text{K}$--$64\text{K}$ over \texttt{dense\_full\_ckpt\_compiled} (with tight latency variance across the $4$ timed iterations, e.g., $64\text{K}$ Full-FT online $\rho=0.20$ median $6{,}477.5\,\mathrm{ms}$, range $[6{,}461.2,\, 6{,}566.7]\,\mathrm{ms}$), and $1.66\times$ Full-FT / $1.36\times$ LoRA at $16\text{K}$ against the faster \texttt{dense\_partial\_ckpt\_50\_compiled} baseline. Second, comparing supplied-mask rows shows that flat-$U$ (\texttt{cdwb\_u\_ckpt\_stream}) matches or slightly beats nested-cone wall time ($6{,}179.3$ vs.\ $6{,}201.6\,\mathrm{ms}$ Full-FT and $6{,}543.6$ vs.\ $6{,}579.8\,\mathrm{ms}$ LoRA at $64\text{K}$, $\rho=0.20$), so the nested cone's value is quality rather than extra speed over a flat mask. Third, \texttt{recompute\_o\_active} cuts online pinned host staging by $40\%$ ($22.50 / 45.00 \to 13.50 / 27.00\,\mathrm{GiB}$) at a $3\%$--$12\%$ step-time penalty at $\rho=0.20$ (it speeds up LoRA only at $\rho=0.10$, where no quality evaluation was performed). Fourth, GPU peak allocation drops from $47.84 \to 35.41\,\mathrm{GiB}$ (Full-FT) and $56.16 \to 22.89\,\mathrm{GiB}$ (LoRA, $2.45\times$ total GPU reduction; estimated peak allocation above static state drops from $\approx 17.3 \to 4.9\,\mathrm{GiB}$ Full-FT and $\approx 40.6 \to 7.3\,\mathrm{GiB}$ LoRA, though note compiled LoRA peaks above eager LoRA's $50.16\,\mathrm{GiB}$). Crucially, online streaming \emph{relocates} rather than eliminates total activation bytes: at $64\text{K}$ Full-FT, $4.9\,\mathrm{GiB}$ GPU + $45.0\,\mathrm{GiB}$ pinned host exceeds dense's $17.3\,\mathrm{GiB}$ GPU footprint, whereas known/cached masks reduce host staging to $3.60 / 7.20\,\mathrm{GiB}$ ($\rho=0.20$).
+
+\paragraph{GRPO scoring-pass fusion.}
+In standalone scoring-pass benchmarks on \texttt{Qwen/Qwen3-8B} ($\rho=0.20$), fusing one-hop anchor harvesting into the \texttt{old\_log\_probs} pass adds $+35.29\,\mathrm{ms}$ at $16\text{K}$ and $+108.68\,\mathrm{ms}$ at $32\text{K}$ (bitwise identical \texttt{old\_log\_probs} and entropy), yielding $1.61\times$--$1.68\times$ combined $(\text{Dense} + \text{score})/(\text{Sparse} + \text{fused score})$ speedups ($1.42\times$--$1.65\times$ for nested streaming).
+
+\subsection{Real $32\text{K}$--$64\text{K}$ Multi-Turn \textsc{SWE-smith} Agent Trajectory SFT}
+\label{sec:exp_stage_b}
+
+We evaluate real long-context post-training on resolved multi-turn agent trajectories from \texttt{SWE-bench/SWE-smith-trajectories} \citep{yang2025swesmith} (\texttt{split="xml"}), using repository- and instance-disjoint train/eval splits with scattered assistant-only causal-shifted loss masks. Alongside held-out Assistant NLL, Edit-Turn NLL, and Assistant Token Accuracy, we run deterministic greedy generation evaluation on held-out turns measuring tool-name exact match (\texttt{tool\_exact}), file-localization Recall@1 (\texttt{loc@1}), and Python AST validity (\texttt{ast\_valid}). We test three single-seed regimes on an H100 $80\,\mathrm{GB}$ GPU (seed $42$, identical SHA-256 initial weights per regime, $\rho=0.20$ target): (i) a \textbf{$4$-optimizer-step $64\text{K}$ LoRA probe} (\texttt{Qwen3-8B} $r=32$, $16$ train / $16$ eval, $1$ epoch, $\text{grad\_accum}=4$, $4$ updates, $\text{mean } T = 50{,}440$ train / $42{,}178$ eval, $|S|/T = 11.5\%$, \texttt{stream\_cpu}); (ii) $32\text{K}$ Full-FT (\texttt{Qwen3-4B} BF16 + \texttt{\_FP32MasterAdamW}, peak $\text{lr}=2\times 10^{-5}$, $64$ train / $32$ eval, $2$ epochs, $32$ updates, $\text{mean } T = 28{,}101$, $|S|/T = 15.1\%$, \texttt{resident\_fp8}); and (iii) a $32\text{K}$ LoRA $5$-arm comparison (\texttt{Qwen3-8B} $r=32$, $96$ train / $32$ eval, $2$ epochs, $48$ updates, $\text{mean } T = 28{,}265$, $|S|/T = 15.5\%$, \texttt{resident\_fp8}). Results appear in Table~\ref{tab:stage_b} and Figure~\ref{fig:stage_b}.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/stage_b_swe_smith.png}
+  \caption{\textbf{Real $32\text{K}$--$64\text{K}$ multi-turn \textsc{SWE-smith} agent trajectory SFT on NVIDIA H100 $80\,\mathrm{GB}$ (seed $42$).} (a) End-to-end wall-clock speedup vs.\ eager \texttt{dense\_full\_ckpt} alongside both Peak Allocated (\texttt{G}) and Peak Reserved (\texttt{R}) GPU VRAM ($\mathrm{GiB}$) for the $4$-step $64\text{K}$ LoRA probe (\texttt{stream\_cpu}) and $32\text{K}$ Full-FT (\texttt{resident\_fp8*}). (b) \cdwb{} context-path recovery relative to \texttt{prefix\_stopgrad} ($0\%$) and dense ($100\%$), alongside $64\text{K}$ probe greedy downstream metrics ($9/32$ vs.\ $8/32$ tool names; $2/32$ exact actions each; $6/17$ AST-valid each).}
+  \label{fig:stage_b}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Real $32\text{K}$--$64\text{K}$ multi-turn \textsc{SWE-smith} agent trajectory SFT} (H100 $80\,\mathrm{GB}$, seed $42$). Context-path recovery is $(\text{Prefix} - \text{Arm})/(\text{Prefix} - \text{Dense})$ for NLL (and inverted for \texttt{loc@1}). Peak GPU VRAM reports both \textbf{Allocated / Reserved} in binary $\mathrm{GiB}$. On $32\text{K}$ runs, $^*$ denotes \texttt{kv\_storage="resident\_fp8"} holding FP8 inactive KV on GPU (no \texttt{stream\_cpu} run was measured for $32\text{K}$ Full-FT).}
+\label{tab:stage_b}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{Asst} & \textbf{Edit} & \textbf{Asst} & \textbf{\texttt{tool}} & \textbf{\texttt{loc}} & \textbf{\texttt{ast}} & \textbf{Wall (s)} & \textbf{Alloc / Res} & \textbf{Context-Path} \\
+ & \textbf{NLL $\downarrow$} & \textbf{NLL $\downarrow$} & \textbf{Acc $\uparrow$} & \textbf{\texttt{exact}} & \textbf{\texttt{@1}} & \textbf{\texttt{valid}} & \textbf{/ Spd} & \textbf{(GiB)} & \textbf{Recovery} \\
+\midrule
+\multicolumn{10}{@{}l}{\emph{(a) $64\text{K}$ LoRA \textbf{4-Optimizer-Step Probe} (\texttt{Qwen3-8B} $r=32$, $16$ tr / $16$ ev, $1$ ep, $\text{ga}=4$, $\text{mean } T = 50{,}440$, $|S|/T = 11.5\%$, \texttt{stream\_cpu})}} \\
+\midrule
+\texttt{pre\_eval} (untrained) & $0.5643$ & $0.4286$ & $91.82\%$ & --- & --- & --- & --- & --- & --- \\
+\texttt{dense\_full\_ckpt} (eager) & $0.2696$ & $0.2219$ & $92.21\%$ & $0.250$ ($8/32$) & $0.391$ & $0.353$ ($6/17$) & $201.2$ ($1.00\times$) & $50.64 / 52.36$ & $100\% / 100\%$ \\
+\texttt{cdwb\_nested\_cached\_u\_ckpt} ($\rho=0.202$) & $0.2700$ & $0.2221$ & $92.19\%$ & $0.281$ ($9/32$) & $0.391$ & $0.353$ ($6/17$) & \bmath{$108.2$ ($1.86\times$)} & $23.07 / 58.69$ & $98.3\% / 98.6\%$ \\
+\texttt{prefix\_stopgrad\_u\_ckpt} ($U=S$, $11.5\%$) & $0.2895$ & $0.2364$ & $92.26\%$ & $0.188$ ($6/32$) & $0.375$ & $0.294$ ($5/17$) & $75.4$ ($2.67\times$) & $24.76 / 41.58$ & $0\% / 0\%$ (ref) \\
+\midrule
+\multicolumn{10}{@{}l}{\emph{(b) $32\text{K}$ Full-FT (\texttt{Qwen3-4B} BF16 + \texttt{\_FP32MasterAdamW}, $\text{lr}=2\times 10^{-5}$, $64$ tr / $32$ ev, $2$ ep, $32$ steps, $\text{mean } T = 28{,}101$, $|S|/T = 15.1\%$, \texttt{resident\_fp8})}} \\
+\midrule
+\texttt{pre\_eval} (untrained) & $0.6302$ & $0.5015$ & $90.40\%$ & --- & --- & --- & --- & --- & --- \\
+\texttt{dense\_full\_ckpt} (eager) & $0.2790$ & $0.2610$ & $92.19\%$ & $0.500$ ($16/32$) & $0.398$ & $0.062$ ($1/16$) & $531.0$ ($1.00\times$) & $65.42 / 68.13$ & $100\% / 100\% / 100\%$ \\
+\texttt{cdwb\_nested\_cached\_u\_ckpt} ($\rho=0.207$) & $0.2837$ & $0.2648$ & $92.11\%$ & $0.438$ ($14/32$) & $0.367$ & $0.062$ ($1/16$) & \bmath{$249.2$ ($2.13\times$)} & $73.73^* / 75.47^*$ & $48.8\% / 47.3\% / 50.0\%$ \\
+\texttt{prefix\_stopgrad\_u\_ckpt} ($U=S$, $15.1\%$) & $0.2881$ & $0.2683$ & $91.96\%$ & $0.438$ ($14/32$) & $0.336$ & $0.000$ ($0/16$) & $202.8$ ($2.62\times$) & $62.15 / 63.67$ & $0\% / 0\% / 0\%$ (ref) \\
+\midrule
+\multicolumn{10}{@{}l}{\emph{(c) $32\text{K}$ LoRA $5$-Arm (\texttt{Qwen3-8B} $r=32$, $96$ tr / $32$ ev, $2$ ep, $48$ steps, $\text{mean } T = 28{,}265$, $|S|/T = 15.5\%$, \texttt{resident\_fp8})}} \\
+\midrule
+\texttt{pre\_eval} (untrained) & $0.5998$ & $0.4641$ & $90.97\%$ & --- & --- & --- & --- & --- & --- \\
+\texttt{dense\_full\_ckpt} (eager) & $0.2387$ & $0.2185$ & $92.51\%$ & $0.531$ & $0.438$ & $0.000$ & $1{,}023.0$ ($1.00\times$) & $33.82 / 36.03$ & --- \\
+\texttt{dense\_compiled\_fused} (per-layer compile) & $0.2376$ & $0.2176$ & $92.54\%$ & $0.625$ & $0.469$ & $0.125$ & $799.9$ ($1.28\times$) & $36.82 / 38.14$ & --- \\
+\texttt{cdwb\_nested\_cached\_u\_ckpt} ($\rho=0.204$) & $0.2388$ & $0.2185$ & $92.51\%$ & $0.531$ & $0.406$ & $0.000$ & \bmath{$454.1$ ($2.25\times$)} & $38.98^* / 39.63^*$ & no NLL sep. \\
+\texttt{resnorm\_global} (local proxy, $\rho=0.204$) & $0.2385$ & $0.2187$ & $92.52\%$ & $0.531$ & $0.375$ & $0.000$ & $724.6^\dagger$ ($1.41\times$) & $24.91 / 26.70$ & no NLL sep. \\
+\texttt{prefix\_stopgrad\_u\_ckpt} ($U=S$, $15.5\%$) & $0.2388$ & $0.2190$ & $92.52\%$ & $0.531$ & $0.406$ & $0.000$ & $404.4$ ($2.53\times$) & $24.91 / 25.87$ & no NLL sep. (ref) \\
+\bottomrule
+\multicolumn{10}{@{}l}{\footnotesize $^\dagger$Includes $285.5\,\mathrm{s}$ separate norm-harvesting pass in our local proxy; \texttt{fwd\_bwd\_opt} time alone is $438.6\,\mathrm{s}$ vs.\ $453.6\,\mathrm{s}$ for \cdwb{}.}
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{$64\text{K}$ LoRA $4$-optimizer-step probe.}
+Because this run performs only $4$ optimizer updates ($16$ trajectories, $1$ epoch, $\text{grad\_accum}=4$), it measures early-descent behavior rather than converged fine-tuning quality. Across $n=16$ held-out trajectories, \texttt{prefix\_stopgrad} trails eager \texttt{dense\_full\_ckpt} by $+0.01984$ $[+0.01101, +0.02868]$ Assistant NLL and $+0.01452$ $[+0.00843, +0.02061]$ Edit-Turn NLL, while \cdwb{} ($\rho=0.202$, \texttt{stream\_cpu}) stays within $+0.00034$ $[+0.000004, +0.00068]$ Assistant NLL and $+0.00021$ $[-0.00005, +0.00046]$ Edit-Turn NLL of dense---a $98.3\%$ ($5{,}000$-draw paired trajectory bootstrap $95\%$ CI $[96.0\%, 99.8\%]$, conditional on seed $42$) and $98.6\%$ ($[96.5\%, 100.0\%]$) closure of that early-descent NLL gap---while running \bmath{$1.86\times$} faster ($108.2\,\mathrm{s}$ vs.\ $201.2\,\mathrm{s}$ vs.\ eager dense). Token accuracy is flat across arms ($92.21\% / 92.19\% / 92.26\%$, with stop-gradient slightly highest). On $32$ evaluated greedy generation turns, \cdwb{} matches $9/32$ tool names vs.\ $8/32$ for dense (paired difference $+3.13\,\mathrm{pp}$, $95\%$ CI $[-3.25, +9.50]\,\mathrm{pp}$), $2/32$ exact full actions (with arguments) for both, $0.391$ \texttt{loc@1} for both, and $6/17$ AST-valid edits for both---providing no statistically distinguishable downstream difference over dense. On GPU memory, peak \emph{allocated} VRAM drops from $50.64 \to 23.07\,\mathrm{GiB}$, whereas peak \emph{reserved} VRAM is higher for \cdwb{} ($58.69$ vs.\ $52.36\,\mathrm{GiB}$) due to PyTorch allocator caching across streaming buffers; practitioners provisioning GPUs should budget for both figures.
+
+\paragraph{$32\text{K}$ Full-FT (\texttt{Qwen3-4B}).}
+Under Full-FT ($32$ updates, $|S|/T = 15.1\%$, peak $\text{lr}=2\times 10^{-5}$), \texttt{prefix\_stopgrad} degrades by $+0.00902$ $[+0.00748, +0.01056]$ Assistant NLL and $+0.00732$ $[+0.00542, +0.00920]$ Edit-Turn NLL. Adding $+5.6$ percentage points of total sequence-layer slots ($+37\%$ relative to $|S|$, realized $\rho = 0.207$ under the same $\rho=0.20$ target), \cdwb{} runs \bmath{$2.13\times$} faster than eager dense ($249.2\,\mathrm{s}$ vs.\ $531.0\,\mathrm{s}$; slower than stop-grad's $202.8\,\mathrm{s}$) and recovers $48.8\%$ ($95\%$ bootstrap CI $[37.9\%, 60.2\%]$) of the Assistant NLL gap and $47.3\%$ ($[32.3\%, 59.1\%]$) of the Edit-Turn NLL gap, while remaining significantly worse than dense by $+0.00462$ $[+0.00330, +0.00594]$ Assistant NLL and $+0.00386$ $[+0.00274, +0.00497]$ Edit-Turn NLL. Downstream, \texttt{tool\_exact} equals stop-gradient ($14/32 = 0.438$ vs.\ dense $16/32 = 0.500$), \texttt{loc@1} recovers $1$ example ($0.367$ vs.\ $0.336$ stop-grad and $0.398$ dense), and \texttt{ast\_valid} is $1/16 = 0.062$ for both \cdwb{} and dense ($0/16$ for stop-grad). Under \texttt{resident\_fp8}, \cdwb{} uses more GPU memory than dense ($73.73 / 75.47$ vs.\ $65.42 / 68.13\,\mathrm{GiB}$ allocated/reserved).
+
+\paragraph{$32\text{K}$ LoRA: stop-gradient and \cdwb{} had similar Assistant NLL.}
+When LoRA is trained for $48$ updates on $32\text{K}$ transcripts ($|S|/T = 15.5\%$), \texttt{prefix\_stopgrad} does not separate from \texttt{dense\_full\_ckpt} on Assistant NLL ($+0.00014$ $[-0.00082, +0.00110]$). Both \texttt{prefix\_stopgrad} ($404.4\,\mathrm{s}$, $24.91 / 25.87\,\mathrm{GiB}$) and \cdwb{} ($454.1\,\mathrm{s}$, $38.98 / 39.63\,\mathrm{GiB}$) reach $0.2388$ Assistant NLL and identical downstream scores (\texttt{tool\_exact} $0.531$, \texttt{loc@1} $0.406$, \texttt{ast\_valid} $0.000$), so paying extra compute and VRAM for the active cone yields no demonstrated Assistant NLL benefit over stop-gradient in this cell. \cdwb{} runs $2.25\times$ faster than eager \texttt{dense\_full\_ckpt} ($1{,}023.0\,\mathrm{s}$) and $1.76\times$ faster than per-layer \texttt{dense\_compiled\_fused} ($799.9\,\mathrm{s}$). Against our local global residual-norm proxy (\texttt{resnorm\_global}), \texttt{fwd\_bwd\_opt} time is $453.6\,\mathrm{s}$ (\cdwb{}) vs.\ $438.6\,\mathrm{s}$ (\texttt{resnorm\_global}); the proxy's longer total wall time ($724.6\,\mathrm{s}$) is entirely an artifact of its unoptimized $285.5\,\mathrm{s}$ separate norm-collection pass. Notably, the two mathematically equivalent dense arms (\texttt{dense\_compiled\_fused} vs.\ \texttt{dense\_full\_ckpt}) differ by $-0.00110$ $[-0.00142, -0.00078]$ Assistant NLL, illustrating the numerical noise floor of BF16/kernel execution order (Section~\ref{sec:limitations}).
+
+\subsection{3-Seed H100 \textsc{SWE-bench} Lite Gold-Patch SFT and Factorial Controls ($\le 12\text{K}$)}
+\label{sec:exp_swebench}
+
+We next evaluate LoRA SFT (\texttt{Qwen/Qwen3-8B}, $r=32, \alpha=64$, BF16 base, FP32 adapters, $2$ epochs, $\text{lr}=10^{-4}$, $\text{grad\_accum}=4$) on $240$ \texttt{SWE-bench\_bm25\_13K} gold patches ($\text{mean } T = 9{,}740$, capped at $12{,}288$, $|S|/T = 4.91\%$) and evaluate on $100$ repo-disjoint held-out \texttt{SWE-bench\_Lite\_bm25\_13K} PRs across $12$ repositories \citep{jimenez2024swebench}. All five core arms are replicated across $3$ training seeds ($\{42, 43, 44\}$, fixed \texttt{data\_seed=42}, verified identical SHA-256 initial weights per seed, all $15/15$ core runs on H100 $80\,\mathrm{GB}$), alongside early-layer partial checkpointing dense baselines (\texttt{dense\_partial\_ckpt\_50}, \texttt{dense\_partial\_ckpt\_33}) on seed $42$. Table~\ref{tab:swebench} summarizes the $3$-seed replication and Figure~\ref{fig:swebench} shows seed-$42$ wall-clock convergence, held-out NLL CIs, and timing breakdown.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/swebench_rft_results.png}
+  \caption{\textbf{Real \textsc{SWE-bench} gold-patch SFT ($\le 12\text{K}$, \texttt{Qwen/Qwen3-8B} LoRA $r=32$, $\rho=0.20$, seed $42$).} (a) Training patch loss vs.\ elapsed wall-clock time; (b) held-out \textsc{SWE-bench} Lite NLL ($n=100$ PRs) with paired $95\%$ conservative CIs; (c) end-to-end training wall time (forward/backward/optimizer vs.\ selection) and peak allocated VRAM.}
+  \label{fig:swebench}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{3-seed H100 $80\,\mathrm{GB}$ \textsc{SWE-bench} Lite gold-patch SFT replication} (\texttt{Qwen/Qwen3-8B} LoRA $r=32$, seeds $42, 43, 44$, mean $\pm$ sd, $n=100$ held-out PRs, $|S|/T = 4.91\%$). Patch NLL recovery measures the fraction of the \texttt{dense\_full\_ckpt} $-$ \texttt{prefix\_stopgrad} Patch NLL gain ($-0.0047$ nats, $0.7\%$) recovered by each sparse arm, with $5{,}000$-draw paired PR bootstrap $95\%$ CIs. Partial-checkpointing dense arms ran on seed $42$ on H100 $80\,\mathrm{GB}$; $^*$ denotes $1.47\times$ $3$-seed mean vs.\ \texttt{dense\_full\_ckpt} and \bmath{$1.18\times$} matched seed-$42$ speedup vs.\ \texttt{dense\_partial\_ckpt\_50} ($643.53 / 544.48\,\mathrm{s}$).}
+\label{tab:swebench}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Arm (H100 $80\,\mathrm{GB}$)} & \textbf{Patch NLL $\downarrow$} & \textbf{Edit NLL $\downarrow$} & \textbf{Patch Acc $\uparrow$} & \textbf{Edit Acc $\uparrow$} & \textbf{Wall (min)} & \textbf{Peak (GiB)} & \textbf{Patch Recovery [95\% CI]} \\
+\midrule
+\texttt{pre\_eval} (untrained) & $0.9322$ & $0.8601$ & $80.36\%$ & $82.11\%$ & --- & --- & --- \\
+\texttt{dense\_full\_ckpt} ($36/36$ ckpt) & $0.6688 \pm 0.0008$ & $0.6707 \pm 0.0013$ & $82.92\%$ & $82.89\%$ & $12.41$ & $23.06$ & $100\%$ \\
+\texttt{dense\_partial\_ckpt\_50} ($18/36$, s42) & $0.6682$ & $0.6709$ & $82.92\%$ & $82.83\%$ & $10.73$ & $59.94$ & --- \\
+\texttt{dense\_partial\_ckpt\_33} ($12/36$, s42) & OOM (step 12) & --- & --- & --- & --- & $72.53$ (OOM) & --- \\
+\texttt{cdwb\_nested\_cached\_u\_ckpt} ($\rho=0.20$) & $0.6698 \pm 0.0006$ & $0.6738 \pm 0.0011$ & $82.88\%$ & $82.92\%$ & \bmath{$8.44$} ($1.47\times / 1.18\times^*$) & $21.21$ & \bmath{$80.3\%$} $[62.0\%, 101.5\%]$ \\
+\texttt{resnorm\_global} (local proxy, $\rho=0.20$) & $0.6730 \pm 0.0008$ & $0.6771 \pm 0.0013$ & $82.77\%$ & $82.81\%$ & $9.53$ & $21.20$ & $12.4\%$ $[-2.4\%, 28.0\%]$ \\
+\texttt{random\_u} (TokenTune-style, $\rho=0.20$) & $0.6728 \pm 0.0003$ & $0.6761 \pm 0.0019$ & $82.75\%$ & $82.82\%$ & $6.06$ & $21.20$ & $15.1\%$ $[-1.2\%, 32.9\%]$ \\
+\texttt{prefix\_stopgrad\_u\_ckpt} ($U=S$, $4.91\%$) & $0.6735 \pm 0.0004$ & $0.6758 \pm 0.0014$ & $82.67\%$ & $82.87\%$ & $5.35$ & $20.73$ & $0\%$ (ref) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{3-seed paired confidence intervals.}
+Averaging per-PR losses across seeds $\{42, 43, 44\}$ and forming conservative $95\%$ CIs (envelope of percentile bootstrap and Student-$t$ over $n=100$ independent PRs, plus $5{,}000$-draw paired PR bootstrap CIs for recovery ratios):
+\begin{itemize}
+  \item \textbf{Context-path recovery (Patch vs.\ Edit-Line NLL):} \texttt{dense\_full\_ckpt} improves over \texttt{prefix\_stopgrad} by $-0.0047$ $[-0.0064, -0.0030]$ Patch NLL (wins $69/100$; $0.7\%$ relative), $-0.0051$ $[-0.0090, -0.0014]$ Edit-Line NLL, and $+0.250\,\mathrm{pp}$ $[+0.149, +0.351]$ Patch Acc. \cdwb{} achieves $-0.0038$ $[-0.0053, -0.0022]$ Patch NLL (wins $76/100$; \bmath{$80.3\%$} recovery, $95\%$ bootstrap CI $[62.0\%, 101.5\%]$) and $+0.206\,\mathrm{pp}$ $[+0.103, +0.309]$ Patch Acc, staying within $+0.0009$ $[-0.0001, +0.0019]$ Patch NLL of dense. On Edit-Line NLL, however, \cdwb{} retains a statistically significant gap to dense of \bmath{$+0.0030$ $[+0.0002, +0.0060]$} ($40.6\%$ Edit-Line recovery, wide $95\%$ bootstrap CI $[-13.1\%, 87.4\%]$). By contrast, \texttt{resnorm\_global} ($-0.0006$ $[-0.0013, +0.0001]$, $12.4\%$ $[-2.4\%, 28.0\%]$) and \texttt{random\_u} ($-0.0007$ $[-0.0015, +0.0000]$, $15.1\%$ $[-1.2\%, 32.9\%]$) are statistically indistinguishable from detaching $100\%$ of the prefix on Patch NLL and do not improve Edit-Line NLL ($+0.0013$ and $+0.0002$ vs.\ stop-grad).
+  \item \textbf{Head-to-head vs.\ local sparse proxies:} \cdwb{} beats \texttt{resnorm\_global} by $-0.0032$ $[-0.0047, -0.0017]$ Patch NLL (wins $68/100$, $3/3$ seeds) and $-0.0033$ $[-0.0058, -0.0008]$ Edit-Line NLL, and beats \texttt{random\_u} by $-0.0031$ $[-0.0047, -0.0014]$ Patch NLL (wins $69/100$, $3/3$ seeds) and $-0.0023$ $[-0.0046, -0.0001]$ Edit-Line NLL.
+  \item \textbf{Wall-clock and memory vs.\ partial checkpointing:} Across $3$ seeds, \cdwb{} runs \bmath{$1.47\times$} faster than \texttt{dense\_full\_ckpt} ($8.44$ vs.\ $12.41\,\mathrm{min}$; $1.52\times$ at $8.13\,\mathrm{min}$ on seeds $43$--$44$ with \texttt{expandable\_segments:True}). On matched seed-$42$ logs (same allocator settings), against $50\%$-checkpointed dense ($643.53\,\mathrm{s} = 10.73\,\mathrm{min}$, $59.94\,\mathrm{GiB}$), \cdwb{} ($544.48\,\mathrm{s}$, $21.26\,\mathrm{GiB}$) is \bmath{$1.18\times$ faster} with $2.82\times$ less peak allocated VRAM, while $33\%$-checkpointed dense OOMs at step $12$ ($72.53\,\mathrm{GiB}$).
+\end{itemize}
+
+\paragraph{Seed-$42$ factorial and control ablations.}
+Five additional controls on identical seed-$42$ weights isolate design choices (noting that three arms---\texttt{cdwb\_1hop}, \texttt{resnorm\_nested}, and \texttt{dense\_nockpt}---executed on NVIDIA H200 $141\,\mathrm{GB}$ rather than H100 $80\,\mathrm{GB}$, so their wall times are not directly compared to H100 arms):
+(1) \emph{Attention mass vs.\ residual norm under the same nested allocator:} \texttt{cdwb\_nested} ($0.6691$, H100) beats \texttt{resnorm\_nested} ($0.6737$, H200) by $-0.0046$ $[-0.0065, -0.0026]$ Patch NLL (wins $70/100$), and top-down nesting marginally improves attention mass over shared $1$-hop \texttt{cdwb\_1hop} ($0.6703$, H200; $-0.0011$ $[-0.0023, -0.0000]$) while slightly degrading residual norm ($0.6722 \to 0.6737$).
+(2) \emph{Epoch-$0$ mask caching:} \texttt{cdwb\_nested\_cached} ($0.6692$, H100) incurs negligible staleness ($+0.0001$ $[-0.0004, +0.0005]$ vs.\ uncached) while cutting wall time by $11.4\%$ ($544.5$ vs.\ $614.8\,\mathrm{s}$).
+(3) \emph{Uncheckpointed dense memory:} \texttt{dense\_nockpt} peaks at $97.18\,\mathrm{GiB}$ (measured on H200 $141\,\mathrm{GB}$), exceeding $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) H100 capacity.
+(4) \emph{3-epoch \texttt{random\_u}:} Running \texttt{random\_u} for $3$ epochs ($9.33\,\mathrm{min}$, H100) overfits to $0.7067$ Patch NLL / $0.7142$ Edit NLL (\cdwb{} wins $96/100$ PRs by $-0.0375$; note a higher-$\rho$ equal-wall random arm was not run).
+(5) \emph{Repo-cluster sensitivity:} Resampling whole repositories ($12$ repos, $10{,}000$ draws), \cdwb{} $-$ \texttt{resnorm\_global} remains negative under PR weighting ($[-0.00594, -0.00125]$), whereas \cdwb{} $-$ \texttt{random\_u} under equal-repo weighting straddles zero ($[-0.00792, +0.00007]$).
+
+\subsection{Gradient Fidelity Diagnostics}
+\label{sec:exp_grad}
+
+To measure how closely our biased estimator approximates exact dense parameter gradients $\nabla_\theta \LCE$ without optimizer confounders, we compute global and critical-span gradient cosine similarity and maximum inactive-token hidden gradient leakage ($\max_{\ell, j \in U_\ell^c} \|\partial \LCE / \partial h_\ell[j]\|_\infty$) on \texttt{Qwen/Qwen3-4B} (A100 $80\,\mathrm{GB}$, exact KV-detach hooks at $\rho = 0.20$) across four benchmarks (Table~\ref{tab:grad_fid}). On real \textsc{SWE-bench} Lite PRs ($n=24$, $\text{mean } T = 5{,}991$, median distance from patched hunk to patch tokens $= 2{,}258$), \cdwb{} nested cones reach $0.9340$ global and $0.9647$ patched-hunk gradient cosine with $0.0$ leakage (confirming both high directional alignment and non-zero estimator bias relative to $1.0$), whereas Global ResNorm drops to $0.7972$ global / $0.1678$ hunk cosine (despite also having $0.0$ leakage) and Bottom-Up ResNorm drops to $0.1320$ hunk cosine while leaking $4.25 \times 10^{-1}$. On procedural multi-turn agentic coding ($T=8192$, $n=18/32$ valid), \cdwb{} nested cones reach $0.9848$ global and $0.9964$ bug-span cosine with $0.0$ leakage. On the long-range $2$-hop stress test ($T=8192$, $n=25/64$ valid), \textbf{shared $2$-hop} (\texttt{cdwb\_2hop}, not nested) reaches $0.9485$ global and $0.9996$ fact-span cosine with $0.0$ leakage. On MATH Level 3--5 rollouts ($n=24$ ablation), nested cones improve over shared $1$-hop ($0.9173$ vs.\ $0.9062$) with $0.0$ leak (vs.\ $2.37 \times 10^{-1}$ leak for unconstrained per-layer masks at $0.9241$). On the larger $80$-rollout ($20$-group, median $T=1{,}230$) MATH fidelity diagnostic using \textbf{shared $2$-hop with CountSketch} (\texttt{sketch\_dim=65536}), \texttt{cdwb\_2hop} achieves $0.8955$ cosine ($95\%$ cluster CI $[0.8846, 0.9062]$) at $\rho=0.20$ ($0.9303$ at $\rho=0.30$) vs.\ $0.7240$ for random selection---passing paired superiority over random and \texttt{no\_anchor}, while returning \textbf{\texttt{INCONCLUSIVE}} on its prespecified $0.90$ cosine threshold.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Gradient-fidelity diagnostics} (\texttt{Qwen/Qwen3-4B}, A100 $80\,\mathrm{GB}$, $\rho=0.20$ unless noted, exact dense gradient reference). Leakage denotes $\max_{\ell, j \in U_\ell^c} \|\partial \LCE / \partial h_\ell[j]\|_\infty$. Selector and estimator variant are shown per column.}
+\label{tab:grad_fid}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Benchmark} & \textbf{\texttt{cdwb\_nested}} & \textbf{\texttt{cdwb\_1hop}} & \textbf{\texttt{cdwb\_2hop}} & \textbf{Global ResNorm} & \textbf{Bottom-Up} & \textbf{Unconstrained /} \\
+ & \textbf{(nested 1-hop)} & \textbf{(shared)} & \textbf{(shared)} & \textbf{Proxy} & \textbf{Proxy} & \textbf{Random} \\
+\midrule
+SWE-bench Lite ($n=24$, $\bar{T}=5991$) & $0.9340 / 0.9647$ & $0.9289 / 0.9365$ & $0.9181 / 0.8837$ & $0.7972 / 0.1678$ & $0.7952 / 0.1320$ & --- \\
+\quad Global / Patched-Hunk Cos (leak) & ($0.0$ leak) & ($0.0$ leak) & ($0.0$ leak) & ($0.0$ leak) & ($4.25{\times}10^{-1}$ leak) & \\
+Agentic Coding ($n=18$, $T=8192$) & $0.9848 / 0.9964$ & --- & $0.9814 / 0.9915$ & $0.8931 / 0.2184$ & --- $/ 0.1548$ & --- \\
+\quad Global / Bug-Span Cos (leak) & ($0.0$ leak) & & ($0.0$ leak) & ($0.0$ leak) & ($3.32{\times}10^{-1}$ leak) & \\
+Long-Range 2-Hop ($n=25$, $T=8192$) & --- & --- & $0.9485 / 0.9996$ & --- & --- & --- \\
+\quad Global / Fact-Span Cos (leak) & & & ($0.0$ leak) & & & \\
+MATH L3--5 Ablation ($n=24$) & $0.9173$ & $0.9062$ & --- & $0.8235$ & $0.8259$ & Unconstr.: $0.9241$ \\
+\quad Global Cos (leak) & ($0.0$ leak) & ($0.0$ leak) & & ($0.0$ leak) & ($9.51{\times}10^{-2}$ leak) & ($2.37{\times}10^{-1}$ leak) \\
+MATH L3--5 Fidelity ($n=80$, $\tilde{T}=1230$) & --- & --- & $0.8955^\ddagger$ & --- & --- & Random: $0.7240$ \\
+\quad Global Cos ($\rho=0.20$; $\rho=0.30$) & & & ($\rho{=}0.30$: $0.9303$) & & & \\
+\bottomrule
+\multicolumn{7}{@{}l}{\footnotesize $^\ddagger$CountSketch (\texttt{sketch\_dim=65536}); 95\% cluster CI $[0.8846, 0.9062]$, returning \texttt{INCONCLUSIVE} on its prespecified $0.90$ threshold.}
+\end{tabular}%
+}
+\end{table}
+
+\section{Related Work}
+\label{sec:related}
+
+Memory-efficient long-context training combines IO-aware exact attention \citep{dao2024flashattention2,shah2024flashattention3}, fused Triton training kernels and chunked linear cross-entropy \citep{hsu2024liger,wijmans2025cutcrossentropy}, activation checkpointing \citep{chen2016sublinear}, host activation offloading \citep{rhu2016vdnn}, parameter-efficient adaptation \citep{hu2022lora}, and sparsified/selective backpropagation \citep{sun2017meprop,jiang2019selectivebackprop}. Earlier sparsified-backprop methods pruned elementwise gradients (\textbf{meProp} \citep{sun2017meprop}) or skipped low-loss examples (\textbf{Selective Backprop} \citep{jiang2019selectivebackprop}). More recently, token-level forward-dense, backward-sparse LLM fine-tuning methods skip backward work on subsets of tokens while keeping dense inference weights; Table~\ref{tab:related} summarizes their methodological differences relative to \cdwb{}.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Methodological positioning of \cdwb{} relative to token-level selective-backpropagation methods.} Published-method rows describe the authors' published algorithms; our empirical comparisons in Section~\ref{sec:exp} evaluate local proxies (\texttt{resnorm\_global}, \texttt{random\_u}) inside \cdwb{}'s runtime rather than external author implementations.}
+\label{tab:related}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}p{2.3cm}p{2.9cm}p{2.7cm}p{3.1cm}p{3.3cm}@{}}
+\toprule
+\textbf{Method} & \textbf{Selection Signal} & \textbf{Sparsified Backward} & \textbf{Layer Structure \& Isolation} & \textbf{Key Methodological Difference} \\
+\midrule
+\textbf{TokenTune} \citep{simoulin2024tokentune} & Attention-agnostic token subset selection & Token subset across transformer blocks & Partitions activations across token subsets; in LM mode applies loss to sampled positions & Does not condition extra context retention on incoming attention from fixed sparse $S$. \\
+\textbf{TokenDrop} \citep{kim2026tokendrop} & Forward residual-update norm $\|h_{\ell+1}-h_\ell\|$ & Skips backward on low-update tokens & Cumulative selection for gradient continuity + lazy scheduling & Selection signal is loss-agnostic (does not condition on supervised tokens $S$). \\
+\textbf{TokenSeek} \citep{zeng2026tokenseek} & Final-layer contextual attention + penultimate activation gradients & Instance-aware token ditching for activation reduction & Per-instance token retention; loss-dependent gradient signal & Uses gradient-informed scoring rather than forward-only attention; does not form top-down nested cones or rectangular sparse-KV kernels. \\
+\textbf{LazyFlash} \citep{deng2026lazyflash} & Attention output-gradient norm $\|dO\|$ + importance sampling (IS) & Tiled FlashAttention backward only & Query-block IS preserves unbiased dense attention gradient in expectation; MLP/norms stay dense & Unbiased attention-only backward vs.\ \cdwb{}'s biased KV-detach + packed-$U$ MLP/QKV/norm checkpointing. \\
+\textbf{\cdwb{} (ours)} & Reverse-depth one-hop incoming attention mass from $S$ & \textbf{Both} rectangular sparse-KV Flash bwd \textbf{\&} packed-$U$ MLP/QKV/norm ckpt & Top-down nested cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$, exact $0.0$ inactive-token grad & Forward-only $S$-conditioned nested cone with rectangular $|I_\ell|\times|U_\ell|$ dKV and pinned host streaming. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{TokenTune} \citep{simoulin2024tokentune} reduces fine-tuning activation memory by partitioning tokens and backpropagating through a sampled subset (in its LM formulation, applying loss to the sampled positions), whereas \cdwb{} holds the task's sparse supervised positions $S$ fixed and selects additional causal context tokens via incoming attention mass. \textbf{TokenDrop} \citep{kim2026tokendrop} estimates token importance gradient-free from forward residual-update norms $\|h_{\ell+1}-h_\ell\|$ combined with cumulative selection for gradient continuity and lazy selection scheduling; unlike \cdwb{}, its importance score does not condition on the target supervised positions $S$. \textbf{TokenSeek} \citep{zeng2026tokenseek} is closely related: it combines final-layer contextual attention with penultimate-layer activation gradients to perform instance-aware token ditching. Because TokenSeek incorporates activation gradients, its score is loss-dependent rather than purely attention-based; however, obtaining penultimate gradients differs in timing from forward-only online harvesting, and TokenSeek retains tokens per instance without formulating top-down nested per-layer cones or rectangular sparse-KV Triton backward kernels. \textbf{LazyFlash} \citep{deng2026lazyflash} shares the forward-dense, backward-sparse framing for long-context fine-tuning, but uses importance sampling (IS) over attention query blocks guided by output-gradient norms $\|dO\|$ to preserve an \emph{unbiased} expectation of the dense attention gradient, while leaving MLP, norm, and projection activations dense. By contrast, \cdwb{} deterministically drops inactive KV paths (introducing gradient bias) while also skipping tokenwise MLP/projection recomputation and activation storage. Because both LazyFlash and \cdwb{} modify attention backward, any composition would require joint implementation and measurement. Neither TokenSeek nor LazyFlash was empirically evaluated in this work.
+
+\section{Limitations}
+\label{sec:limitations}
+
+We highlight four concrete limitations supported by our experiments:
+\begin{enumerate}
+  \item \textbf{$32\text{K}$ LoRA non-separation and regime boundary:} In our $32\text{K}$ LoRA \textsc{SWE-smith} run ($|S|/T = 15.5\%$, $48$ updates), \texttt{prefix\_stopgrad} ($404.4\,\mathrm{s}$, $24.91\,\mathrm{GiB}$) and \cdwb{} ($454.1\,\mathrm{s}$, $38.98\,\mathrm{GiB}$) achieved nearly identical Assistant NLL ($0.2388$ each) and identical downstream scores, so paying extra compute and VRAM for an active cone had no demonstrated Assistant NLL benefit over stop-gradient. While \cdwb{} recovered substantial context-path NLL on $\le 12\text{K}$ \textsc{SWE-bench} Lite ($|S|/T=4.9\%$), $32\text{K}$ Full-FT, and the $4$-update $64\text{K}$ LoRA probe, these runs differ simultaneously in model size, adaptation mode, sequence length, update count, and supervision density, so no single $|S|/T$ threshold is established.
+  \item \textbf{Short $64\text{K}$ horizon, single-seed Stage~B, and numerical noise floor:} While our $\le 12\text{K}$ \textsc{SWE-bench} Lite study is $3$-seed replicated on $100$ PRs (where \cdwb{} still shows a $+0.0030$ Edit-Line NLL gap to dense), our $64\text{K}$ LoRA run is a $4$-optimizer-step probe ($16$ train / $16$ eval trajectories) with flat token accuracy and indistinguishable downstream counts ($9/32$ vs.\ $8/32$ tool names; $2/32$ exact actions each), and all Stage~B runs are single-seed ($42$) with non-containerized turn-level eval rather than Docker-containerized \textsc{SWE-bench} \% Resolved. Moreover, on $32\text{K}$ LoRA, two mathematically identical dense runs (\texttt{dense\_compiled\_fused} vs.\ \texttt{dense\_full\_ckpt}) differed by $-0.00110$ $[-0.00142, -0.00078]$ Assistant NLL---$3\times$ larger than the $+0.00034$ \cdwb{}--dense gap observed on the $4$-step $64\text{K}$ probe.
+  \item \textbf{Host RAM relocation, reserved VRAM, and untested baselines:} Online \texttt{stream\_cpu} lowers GPU allocated peak by relocating activations to $22.50 / 45.00\,\mathrm{GiB}$ of pinned host RAM at $32\text{K}/64\text{K}$ ($13.50 / 27.00\,\mathrm{GiB}$ with \texttt{recompute\_o\_active}), increasing total GPU+host bytes. On the $64\text{K}$ LoRA probe, \cdwb{}'s peak \emph{reserved} GPU VRAM ($58.69\,\mathrm{GiB}$) exceeded dense ($52.36\,\mathrm{GiB}$) despite lower allocated peak ($23.07$ vs.\ $50.64\,\mathrm{GiB}$). Our Stage~A Full-FT sweep excludes optimizer state ($\approx 76\,\mathrm{GiB}$ for \texttt{\_FP32MasterAdamW} on $8\text{B}$). Several strong comparisons remain open: Hopper FlashAttention-3 \citep{shah2024flashattention3}, Liger fused kernels \citep{hsu2024liger}, dense activation offloading \citep{rhu2016vdnn} under a matched host-RAM budget, a recency/nearby-window selector at matched realized $\rho$, a $\rho=1.0$ fusion control, and external implementations of TokenSeek \citep{zeng2026tokenseek} and LazyFlash \citep{deng2026lazyflash}.
+  \item \textbf{Flat-$U$ vs.\ nested speed and runtime scope:} On synthetic scaling, flat-$U$ (\texttt{cdwb\_u\_ckpt\_stream}) matches nested-cone wall time, and quality evidence favoring nested cones over flat $1$-hop rests on a single seed ($-0.0011$ $[-0.0023, -0.0000]$ Patch NLL). The current runtime targets unpadded batch-size-$1$ sequences on Pre-LN decoder-only models without sliding-window attention or dropout; large-scale GRPO coupled to vLLM/SGLang rollouts remains future work.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Causal Decision-Window Backpropagation (\cdwb{}) targets the sparse supervision structure of long-context coding and agent post-training without altering forward semantics or dense checkpoint formats. By combining a top-down nested causal cone driven by one-hop incoming attention mass from $S$ (a biased gradient estimator with exact inactive-token support isolation) with single-pass online harvesting, packed-$U$ checkpointing, pinned host offloading, and rectangular Triton sparse-KV kernels, \cdwb{} delivers $2.09\times$--$2.35\times$ Full-FT (forward+backward without optimizer state) and $1.83\times$--$2.08\times$ LoRA speedups at $32\text{K}$--$64\text{K}$ ($\rho=0.20$) over \texttt{torch.compile} + chunked-CE dense. On $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT, attention-guided selection recovers $80.3\%$ of Patch NLL context-path gain (compared to $12.4\%$ for global residual-norm and $15.1\%$ for random proxies, while leaving a $+0.0030$ Edit-Line NLL gap to dense) at $1.18\times$ matched seed-$42$ speedup over $50\%$-checkpointed dense. Real \textsc{SWE-smith} runs confirm $2.13\times$ speedup on $32\text{K}$ Full-FT and $1.86\times$ on a $4$-update $64\text{K}$ LoRA probe, while delineating regimes such as $32\text{K}$ LoRA where prefix stop-gradient already matches dense Assistant NLL.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
