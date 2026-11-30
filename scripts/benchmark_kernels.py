@@ -47,17 +47,45 @@ from cdwb.hf_patch import (
 )
 from cdwb.hooks import get_decoder_layers
 from cdwb.kernels import CDWBStreamPrefetcher, TRITON_AVAILABLE
-from cdwb.packed_ops import CDWBDecoderBlock, cdwb_selective_ce_loss, track_saved_activation_bytes
+from cdwb.lora import DEFAULT_LORA_TARGETS, attach_lora
+from cdwb.packed_ops import (
+    CDWBDecoderBlock,
+    cdwb_selective_ce_loss,
+    configure_partial_checkpointing,
+    has_liger_fused_ce,
+    track_saved_activation_bytes,
+)
+
+DENSE_HF_MODES: tuple[str, ...] = (
+    "dense_nockpt",
+    "dense_full_ckpt",
+    "dense_partial_ckpt_50",
+    "dense_full_ckpt_compiled",
+    "dense_partial_ckpt_50_compiled",
+    "dense_nockpt_compiled",
+)
 
 HF_MODES: tuple[str, ...] = (
     "dense_nockpt",
     "dense_full_ckpt",
+    "dense_partial_ckpt_50",
     "cdwb_exact",
     "cdwb_resident_fp8",
     "cdwb_stream_cpu",
     "cdwb_u_ckpt_resident",
     "cdwb_u_ckpt_stream",
+    "cdwb_nested_u_ckpt_fp8",
     "cdwb_nested_u_ckpt_stream",
+    "cdwb_nested_u_ckpt_stream_recomp_o",
+    "cdwb_online_nested_u_ckpt_stream",
+    "cdwb_online_nested_u_ckpt_stream_recomp_o",
+)
+
+ALL_HF_MODES: tuple[str, ...] = (
+    *HF_MODES,
+    "dense_full_ckpt_compiled",
+    "dense_partial_ckpt_50_compiled",
+    "dense_nockpt_compiled",
 )
 
 
@@ -172,6 +200,7 @@ def _collect_environment(device: torch.device, model: nn.Module | None = None) -
         "transformers_version": transformers.__version__,
         "triton_available": TRITON_AVAILABLE,
         "triton_version": triton_ver,
+        "liger_fused_ce_available": has_liger_fused_ce(),
         "git_commit": _git_commit(),
     }
     if device.type == "cuda":
@@ -205,86 +234,149 @@ def benchmark_hf_mode(
     warmup: int,
     iters: int,
     backend: str,
+    *,
+    ce_chunk_size: int | None = None,
+    use_liger: bool = False,
+    fwd_chunk_size: int | None = 8192,
 ) -> dict[str, Any]:
-    """Benchmark a HuggingFace CausalLM across No-Ckpt, Full-Ckpt, and CDWBPackedContext."""
+    """Benchmark a HuggingFace CausalLM across dense baselines (no-ckpt, full-ckpt, partial-ckpt,
+    torch.compile + fused/chunked CE) and CDWBPackedContext modes (packed-U, U-ckpt, nested,
+    recompute-O, and single-pass online harvest).
+    """
     device = input_ids.device
-    active_mask = torch.zeros(input_ids.shape[1], dtype=torch.bool, device=device)
+    seq_len = int(input_ids.shape[1])
+    active_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
     active_mask[pos_u] = True
     _assert_zero_dropout(model)
 
+    is_compiled_dense = mode_name in (
+        "dense_full_ckpt_compiled",
+        "dense_partial_ckpt_50_compiled",
+        "dense_nockpt_compiled",
+    )
+    is_dense = mode_name in DENSE_HF_MODES
+    rho_eff = float(pos_u.numel()) / max(1, seq_len)
+
     # Precompute nested cones once outside timed iterations (matching active_mask precomputation).
     nested_pos_u: list[torch.Tensor] | None = None
-    if mode_name == "cdwb_nested_u_ckpt_stream":
+    if mode_name in (
+        "cdwb_nested_u_ckpt_fp8",
+        "cdwb_nested_u_ckpt_stream",
+        "cdwb_nested_u_ckpt_stream_recomp_o",
+    ):
         n_layers = len(get_decoder_layers(model))
-        rho_eff = float(pos_u.numel()) / max(1, int(input_ids.shape[1]))
-        nested_pos_u = build_ramped_nested_pos_u(
-            int(input_ids.shape[1]), n_layers, pos_s, rho_eff, device
-        )
+        nested_pos_u = build_ramped_nested_pos_u(seq_len, n_layers, pos_s, rho_eff, device)
 
-    def _configure_ckpt(enable: bool) -> None:
-        if enable:
-            if hasattr(model, "activation_checkpointing_enable"):
-                model.activation_checkpointing_enable(
-                    activation_checkpointing_kwargs={"use_reentrant": False}
-                )
-            else:
-                model.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs={"use_reentrant": False}
-                )
+    def _configure_ckpt_for_mode() -> None:
+        if mode_name in ("dense_full_ckpt", "dense_full_ckpt_compiled"):
+            configure_partial_checkpointing(model, 1.0)
+        elif mode_name in ("dense_partial_ckpt_50", "dense_partial_ckpt_50_compiled"):
+            configure_partial_checkpointing(model, 0.50)
         else:
-            if hasattr(model, "activation_checkpointing_disable"):
-                model.activation_checkpointing_disable()
-            elif hasattr(model, "gradient_checkpointing_disable"):
-                model.gradient_checkpointing_disable()
+            configure_partial_checkpointing(model, 0.0)
         # Keep ALL modes in matched train() mode (zero dropout already verified above).
         model.train()
 
+    # For compiled dense baselines, compile individual decoder layers and restore originals on exit.
+    saved_layer_forwards: list[tuple[nn.Module, Any]] = []
+    if is_compiled_dense:
+        layers = get_decoder_layers(model)
+        for lyr in layers:
+            saved_layer_forwards.append((lyr, lyr.forward))
+            lyr.forward = torch.compile(lyr.forward, fullgraph=False)  # type: ignore[method-assign]
+
+    eff_ce_chunk = ce_chunk_size
+    eff_use_liger = use_liger
+    if is_compiled_dense:
+        eff_use_liger = True
+        if eff_ce_chunk is None:
+            eff_ce_chunk = 1024
+
     def _run_once(measure_saved: bool) -> tuple[float, float, int, int]:
         model.zero_grad(set_to_none=True)
-        _configure_ckpt(mode_name == "dense_full_ckpt")
+        _configure_ckpt_for_mode()
 
         dev_bytes = 0
         cpu_bytes = 0
 
-        if mode_name in ("dense_nockpt", "dense_full_ckpt"):
+        if is_dense:
             _sync(device)
             t0 = time.perf_counter()
             if measure_saved:
                 with track_saved_activation_bytes(exclude_params=model, primary_device=device) as mem:
                     h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
-                    loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s)
+                    loss = cdwb_selective_ce_loss(
+                        h,
+                        model.lm_head.weight,
+                        targets,
+                        pos_s,
+                        chunk_size=eff_ce_chunk,
+                        use_liger=eff_use_liger,
+                    )
                 dev_bytes, cpu_bytes = mem.device_bytes, mem.cpu_offload_bytes
             else:
                 h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
-                loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s)
+                loss = cdwb_selective_ce_loss(
+                    h,
+                    model.lm_head.weight,
+                    targets,
+                    pos_s,
+                    chunk_size=eff_ce_chunk,
+                    use_liger=eff_use_liger,
+                )
             _sync(device)
             t1 = time.perf_counter()
             loss.backward()
         else:
-            mode_cfg = {
-                "cdwb_exact": ("exact", False, False),
-                "cdwb_resident_fp8": ("resident_fp8", False, False),
-                "cdwb_stream_cpu": ("stream_cpu", False, False),
-                "cdwb_u_ckpt_resident": ("resident_fp8", True, False),
-                "cdwb_u_ckpt_stream": ("stream_cpu", True, False),
-                "cdwb_nested_u_ckpt_stream": ("stream_cpu", True, True),
+            # (kv_storage, u_ckpt, is_nested, recompute_o_active, is_online)
+            mode_cfg: dict[str, tuple[str, bool, bool, bool, bool]] = {
+                "cdwb_exact": ("exact", False, False, False, False),
+                "cdwb_resident_fp8": ("resident_fp8", False, False, False, False),
+                "cdwb_stream_cpu": ("stream_cpu", False, False, False, False),
+                "cdwb_u_ckpt_resident": ("resident_fp8", True, False, False, False),
+                "cdwb_u_ckpt_stream": ("stream_cpu", True, False, False, False),
+                "cdwb_nested_u_ckpt_fp8": ("resident_fp8", True, True, False, False),
+                "cdwb_nested_u_ckpt_stream": ("stream_cpu", True, True, False, False),
+                "cdwb_nested_u_ckpt_stream_recomp_o": ("stream_cpu", True, True, True, False),
+                "cdwb_online_nested_u_ckpt_stream": ("stream_cpu", True, True, False, True),
+                "cdwb_online_nested_u_ckpt_stream_recomp_o": ("stream_cpu", True, True, True, True),
             }
             if mode_name not in mode_cfg:
                 raise ValueError(f"Unknown mode_name={mode_name!r}")
-            kv_storage, u_ckpt, is_nested = mode_cfg[mode_name]
-            if is_nested:
+            kv_storage, u_ckpt, is_nested, recomp_o, is_online = mode_cfg[mode_name]
+            if is_online:
+                ctx_mgr = CDWBPackedContext(
+                    model,
+                    pos_s=pos_s,
+                    kv_storage=kv_storage,  # type: ignore[arg-type]
+                    backend=backend,
+                    u_checkpointing=u_ckpt,
+                    fwd_chunk_size=fwd_chunk_size,
+                    recompute_o_active=recomp_o,
+                    online_select_ratio=rho_eff,
+                    online_nested=is_nested,
+                )
+            elif is_nested:
                 assert nested_pos_u is not None
                 ctx_mgr = CDWBPackedContext(
                     model,
                     pos_u_per_layer=nested_pos_u,
                     pos_s=pos_s,
-                    kv_storage=kv_storage,
+                    kv_storage=kv_storage,  # type: ignore[arg-type]
                     backend=backend,
                     u_checkpointing=u_ckpt,
+                    fwd_chunk_size=fwd_chunk_size,
+                    recompute_o_active=recomp_o,
                 )
             else:
                 ctx_mgr = CDWBPackedContext(
-                    model, active_mask, kv_storage=kv_storage, backend=backend, u_checkpointing=u_ckpt
+                    model,
+                    active_mask,
+                    kv_storage=kv_storage,  # type: ignore[arg-type]
+                    backend=backend,
+                    u_checkpointing=u_ckpt,
+                    fwd_chunk_size=fwd_chunk_size,
+                    recompute_o_active=recomp_o,
                 )
             _sync(device)
             t0 = time.perf_counter()
@@ -294,11 +386,25 @@ def benchmark_hf_mode(
                         exclude_params=model, primary_device=device, prefetcher=ctx.prefetcher
                     ) as mem:
                         h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
-                        loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s)
+                        loss = cdwb_selective_ce_loss(
+                            h,
+                            model.lm_head.weight,
+                            targets,
+                            pos_s,
+                            chunk_size=eff_ce_chunk,
+                            use_liger=eff_use_liger,
+                        )
                     dev_bytes, cpu_bytes = mem.device_bytes, mem.cpu_offload_bytes
                 else:
                     h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
-                    loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s)
+                    loss = cdwb_selective_ce_loss(
+                        h,
+                        model.lm_head.weight,
+                        targets,
+                        pos_s,
+                        chunk_size=eff_ce_chunk,
+                        use_liger=eff_use_liger,
+                    )
                 _sync(device)
                 t1 = time.perf_counter()
                 loss.backward()
@@ -387,6 +493,15 @@ def benchmark_hf_mode(
             "saved_cpu_offload_mb": None,
             "peak_cuda_mb": round(peak_oom_mb, 2),
         }
+    finally:
+        if saved_layer_forwards:
+            for lyr, orig_fwd in saved_layer_forwards:
+                lyr.forward = orig_fwd  # type: ignore[method-assign]
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
+        configure_partial_checkpointing(model, 0.0)
 
     # Cleanup OUTSIDE `except` so `exc.__traceback__` has already been released.
     model.zero_grad(set_to_none=True)
@@ -788,6 +903,33 @@ def main() -> int:
         default=None,
         help="Optional comma-separated subset of modes to run (default: all HF_MODES).",
     )
+    parser.add_argument(
+        "--train-mode",
+        type=str,
+        default="full_ft",
+        choices=["full_ft", "lora"],
+        help="Train all parameters ('full_ft') or attach float32 LoRA adapters ('lora').",
+    )
+    parser.add_argument("--lora-rank", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=float, default=64.0)
+    parser.add_argument("--tiny-arch", type=str, default="qwen3", choices=["qwen3", "llama3"])
+    parser.add_argument(
+        "--ce-chunk-size",
+        type=int,
+        default=1024,
+        help="Chunk size for selective linear cross-entropy (0 disables chunking).",
+    )
+    parser.add_argument(
+        "--use-liger",
+        action="store_true",
+        help="Use Liger fused linear CE when installed (else chunked CE fallback).",
+    )
+    parser.add_argument(
+        "--fwd-chunk-size",
+        type=int,
+        default=8192,
+        help="Sequence chunk size for U-ckpt forward MLP/norm (0 disables chunking).",
+    )
     parser.add_argument("--output-json", type=str, default=None)
     args = parser.parse_args()
 
@@ -815,19 +957,22 @@ def main() -> int:
     pos_u = torch.linspace(0, max_valid_pos, steps=min(m_u, max_valid_pos + 1), device=device).long().unique()
     pos_s = pos_u[-max(1, min(int(pos_u.numel()), m_u // 4)) :]
 
-    all_modes = list(HF_MODES)
+    all_modes = list(ALL_HF_MODES)
     if args.modes:
         modes = [m.strip() for m in args.modes.split(",") if m.strip()]
         unknown = [m for m in modes if m not in all_modes]
         if unknown or not modes:
             raise ValueError(f"Unknown --modes {unknown!r}; expected subset of {all_modes}")
     else:
-        modes = all_modes
+        modes = list(HF_MODES)
+    ce_chunk = int(args.ce_chunk_size) if int(args.ce_chunk_size) > 0 else None
+    fwd_chunk = int(args.fwd_chunk_size) if int(args.fwd_chunk_size) > 0 else None
     selection_timing: dict[str, Any] | None = None
     scoring_fusion_timing: dict[str, Any] | None = None
     effective_cfg: dict[str, Any] = {
         "device": str(device),
         "dtype": args.dtype,
+        "train_mode": args.train_mode,
         "seq_len": args.seq_len,
         "rho": args.rho,
         "num_active": int(pos_u.numel()),
@@ -835,6 +980,9 @@ def main() -> int:
         "warmup": args.warmup,
         "iters": args.iters,
         "backend": args.backend,
+        "ce_chunk_size": ce_chunk,
+        "use_liger": bool(args.use_liger),
+        "fwd_chunk_size": fwd_chunk,
     }
 
     if args.model is not None or args.hf_qwen3:
@@ -848,6 +996,25 @@ def main() -> int:
             vocab = int(model.config.vocab_size)
             label = f"HF model={args.model}"
             effective_cfg["model"] = args.model
+        elif args.tiny_arch == "llama3":
+            from transformers import LlamaConfig, LlamaForCausalLM
+
+            cfg = LlamaConfig(
+                vocab_size=args.vocab_size,
+                hidden_size=args.hidden_size,
+                intermediate_size=args.intermediate_size,
+                num_hidden_layers=args.num_layers,
+                num_attention_heads=args.num_heads,
+                num_key_value_heads=args.num_kv_heads,
+                head_dim=args.hidden_size // args.num_heads,
+                max_position_embeddings=max(512, args.seq_len + 16),
+                attention_dropout=0.0,
+                tie_word_embeddings=False,
+            )
+            model = LlamaForCausalLM(cfg).to(device=device, dtype=dtype)
+            vocab = args.vocab_size
+            label = f"HF LlamaForCausalLM (layers={args.num_layers}, hidden={args.hidden_size})"
+            effective_cfg["hf_llama3_synthetic"] = True
         else:
             from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -868,20 +1035,45 @@ def main() -> int:
             label = f"HF Qwen3ForCausalLM (layers={args.num_layers}, hidden={args.hidden_size})"
             effective_cfg["hf_qwen3_synthetic"] = True
 
+        if args.train_mode == "lora":
+            attach_lora(
+                model,
+                rank=int(args.lora_rank),
+                alpha=float(args.lora_alpha),
+                targets=DEFAULT_LORA_TARGETS,
+                seed=0,
+                adapter_dtype=torch.float32,
+                freeze_base=True,
+            )
+            effective_cfg["lora_rank"] = int(args.lora_rank)
+            effective_cfg["lora_alpha"] = float(args.lora_alpha)
+
         env = _collect_environment(device, model=model)
         input_ids = torch.randint(0, vocab, (1, args.seq_len), device=device)
         targets = torch.randint(0, vocab, (1, args.seq_len), device=device)
 
         print(
-            f"=== CDWB Kernel & Packed-U Benchmark ({label}) ===\n"
+            f"=== CDWB Kernel & Packed-U Benchmark ({label} | {args.train_mode}) ===\n"
             f"device={device} gpu={env.get('gpu_name', 'n/a')} dtype={args.dtype} "
-            f"triton={TRITON_AVAILABLE} backend={args.backend} hf_attn={env.get('hf_attn_implementation')}\n"
+            f"triton={TRITON_AVAILABLE} liger={env.get('liger_fused_ce_available')} backend={args.backend} "
+            f"hf_attn={env.get('hf_attn_implementation')}\n"
             f"T={args.seq_len} |U|={pos_u.numel()} ({pos_u.numel()/args.seq_len:.2f}) |S|={pos_s.numel()} "
-            f"warmup={args.warmup} iters={args.iters} (all modes in matched train() mode; precomputed U)\n"
+            f"warmup={args.warmup} iters={args.iters} ce_chunk={ce_chunk} fwd_chunk={fwd_chunk}\n"
         )
         results = [
             benchmark_hf_mode(
-                model, input_ids, targets, pos_u, pos_s, m, args.warmup, args.iters, args.backend
+                model,
+                input_ids,
+                targets,
+                pos_u,
+                pos_s,
+                m,
+                args.warmup,
+                args.iters,
+                args.backend,
+                ce_chunk_size=ce_chunk,
+                use_liger=bool(args.use_liger),
+                fwd_chunk_size=fwd_chunk,
             )
             for m in modes
         ]

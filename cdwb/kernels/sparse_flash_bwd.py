@@ -43,6 +43,54 @@ except ImportError:
 KVStorageMode = Literal["exact", "resident_fp8", "stream_cpu"]
 
 _FP8_E4M3_MAX = 448.0
+_LOG2E = 1.4426950408889634
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _quantize_kv_fp8_kernel(
+        X_ptr,
+        Q_ptr,
+        S_ptr,
+        stride_x_row,
+        stride_q_row,
+        D,
+        FP8_MAX: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        offs_i64 = offs.to(tl.int64)
+
+        x = tl.load(X_ptr + row * stride_x_row + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=0)
+        amax = tl.maximum(amax, 1.0e-12)
+        scale = amax / FP8_MAX
+        q = tl.maximum(tl.minimum(x / scale, FP8_MAX), -FP8_MAX).to(Q_ptr.dtype.element_ty)
+        tl.store(Q_ptr + row * stride_q_row + offs_i64, q, mask=mask)
+        tl.store(S_ptr + row, scale)
+
+    @triton.jit
+    def _dequantize_kv_fp8_kernel(
+        Q_ptr,
+        S_ptr,
+        Y_ptr,
+        stride_q_row,
+        stride_y_row,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        offs_i64 = offs.to(tl.int64)
+
+        q = tl.load(Q_ptr + row * stride_q_row + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        scale = tl.load(S_ptr + row).to(tl.float32)
+        y = (q * scale).to(Y_ptr.dtype.element_ty)
+        tl.store(Y_ptr + row * stride_y_row + offs_i64, y, mask=mask)
 
 
 def quantize_kv_fp8(t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -53,6 +101,32 @@ def quantize_kv_fp8(t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
             torch.empty_like(t, dtype=q_dtype),
             torch.empty(t.shape[:-1] + (1,), dtype=torch.float32, device=t.device),
         )
+
+    if (
+        _HAS_TRITON
+        and t.is_cuda
+        and hasattr(torch, "float8_e4m3fn")
+        and t.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        d = int(t.shape[-1])
+        block_d = max(16, triton.next_power_of_2(d))
+        if block_d <= 1024:
+            x_2d = t.contiguous().reshape(-1, d)
+            n_rows = int(x_2d.shape[0])
+            q_2d = torch.empty((n_rows, d), dtype=torch.float8_e4m3fn, device=t.device)
+            s_1d = torch.empty((n_rows,), dtype=torch.float32, device=t.device)
+            _quantize_kv_fp8_kernel[(n_rows,)](
+                x_2d,
+                q_2d,
+                s_1d,
+                x_2d.stride(0),
+                q_2d.stride(0),
+                d,
+                FP8_MAX=_FP8_E4M3_MAX,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            return q_2d.view(t.shape), s_1d.view(t.shape[:-1] + (1,))
 
     t_f32 = t.float()
     amax = t_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
@@ -71,6 +145,29 @@ def dequantize_kv_fp8(q: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) 
     """Dequantize `(q, scale)` produced by `quantize_kv_fp8` back to `dtype`."""
     if q.numel() == 0:
         return torch.empty_like(q, dtype=dtype)
+    if (
+        _HAS_TRITON
+        and q.is_cuda
+        and dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        d = int(q.shape[-1])
+        block_d = max(16, triton.next_power_of_2(d))
+        if block_d <= 1024:
+            q_2d = q.contiguous().reshape(-1, d)
+            s_1d = scale.contiguous().reshape(-1)
+            n_rows = int(q_2d.shape[0])
+            y_2d = torch.empty((n_rows, d), dtype=dtype, device=q.device)
+            _dequantize_kv_fp8_kernel[(n_rows,)](
+                q_2d,
+                s_1d,
+                y_2d,
+                q_2d.stride(0),
+                y_2d.stride(0),
+                d,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            return y_2d.view(q.shape)
     return (q.float() * scale).to(dtype=dtype)
 
 
@@ -127,23 +224,39 @@ def _validate_dkv_inputs(
     o_active: torch.Tensor,
     do_active: torch.Tensor,
     lse_active: torch.Tensor,
-) -> tuple[int, int, int, int, int]:
+    pos_q: Optional[torch.Tensor] = None,
+    pos_kv: Optional[torch.Tensor] = None,
+) -> tuple[int, int, int, int, int, int]:
     if q_active.ndim != 4 or k_active.ndim != 4 or v_active.ndim != 4:
         raise ValueError("q_active, k_active, and v_active must be 4D tensors")
-    bsz, h_q, m_u, head_dim = q_active.shape
+    bsz, h_q, m_q, head_dim = q_active.shape
     bsz_k, h_kv, m_kv, d_k = k_active.shape
     if k_active.shape != v_active.shape:
         raise ValueError(f"k_active {tuple(k_active.shape)} and v_active {tuple(v_active.shape)} must match")
-    if bsz != bsz_k or m_kv != m_u or d_k != head_dim:
+    if (pos_q is None) != (pos_kv is None):
+        raise ValueError("Provide either both `pos_q` and `pos_kv` (rectangular) or neither (square).")
+    if bsz != bsz_k or d_k != head_dim:
         raise ValueError(
             f"Incompatible active shapes: q={tuple(q_active.shape)}, k={tuple(k_active.shape)}"
         )
+    if pos_q is None:
+        if m_kv != m_q:
+            raise ValueError(
+                f"Incompatible active shapes: q={tuple(q_active.shape)}, k={tuple(k_active.shape)} "
+                "(pass pos_q and pos_kv for rectangular nested-cone dkv)."
+            )
+    else:
+        assert pos_kv is not None
+        if pos_q.ndim != 1 or pos_q.shape[0] != m_q:
+            raise ValueError(f"pos_q must have shape [{m_q}], got {tuple(pos_q.shape)}")
+        if pos_kv.ndim != 1 or pos_kv.shape[0] != m_kv:
+            raise ValueError(f"pos_kv must have shape [{m_kv}], got {tuple(pos_kv.shape)}")
     if h_kv <= 0 or h_q <= 0 or h_q % h_kv != 0:
         raise ValueError(f"H_q ({h_q}) must be a positive multiple of H_kv ({h_kv})")
     if o_active.shape != q_active.shape or do_active.shape != q_active.shape:
         raise ValueError("o_active and do_active must match q_active shape")
-    if lse_active.shape != (bsz, h_q, m_u):
-        raise ValueError(f"lse_active must have shape {(bsz, h_q, m_u)}, got {tuple(lse_active.shape)}")
+    if lse_active.shape != (bsz, h_q, m_q):
+        raise ValueError(f"lse_active must have shape {(bsz, h_q, m_q)}, got {tuple(lse_active.shape)}")
     dev = q_active.device
     if any(t.device != dev for t in (k_active, v_active, o_active, do_active, lse_active)):
         raise ValueError("All tensor arguments to cdwb_flash_bwd_dkv must be on the same device")
@@ -153,7 +266,7 @@ def _validate_dkv_inputs(
             f"q={q_active.dtype}, k={k_active.dtype}, v={v_active.dtype}, "
             f"o={o_active.dtype}, do={do_active.dtype}. Align inputs to a single compute dtype first."
         )
-    return bsz, h_q, h_kv, m_u, head_dim
+    return bsz, h_q, h_kv, m_q, m_kv, head_dim
 
 
 def flash_bwd_dq_ref(
@@ -256,69 +369,102 @@ if _HAS_TRITON:
         H_q,
         GROUP_SIZE,
         sm_scale,
+        sm_scale_log2,
         INPUT_PRECISION: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
-        """Triton kernel for sparse active-query dQ backward."""
+        """Triton kernel for sparse active-query dQ backward with split interior/diagonal causal loop."""
+        LOG2E: tl.constexpr = 1.4426950408889634
         pid_m = tl.program_id(0)
         pid_bh = tl.program_id(1)
 
-        b = pid_bh // H_q
-        h_q = pid_bh % H_q
+        b = (pid_bh // H_q).to(tl.int64)
+        h_q = (pid_bh % H_q).to(tl.int64)
         h_kv = h_q // GROUP_SIZE
 
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_d = tl.arange(0, BLOCK_D)
         mask_m = offs_m < M_u
         mask_d = offs_d < HEAD_DIM
+        offs_m_i64 = offs_m.to(tl.int64)
+        offs_d_i64 = offs_d.to(tl.int64)
 
-        q_pos = tl.load(PosU_ptr + offs_m, mask=mask_m, other=-1)
+        q_pos = tl.load(PosU_ptr + offs_m_i64, mask=mask_m, other=-1)
         max_q_pos = tl.max(q_pos, axis=0)
+        min_q_pos = tl.min(tl.where(mask_m, q_pos, T), axis=0)
 
         q_ptrs = (
-            Q_ptr + b * stride_qb + h_q * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
+            Q_ptr + b * stride_qb + h_q * stride_qh + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
         )
         do_ptrs = (
-            dO_ptr + b * stride_dob + h_q * stride_doh + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod
+            dO_ptr + b * stride_dob + h_q * stride_doh + offs_m_i64[:, None] * stride_dom + offs_d_i64[None, :] * stride_dod
         )
         q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
         do_tile = tl.load(do_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
-        lse_tile = tl.load(LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0)
+        lse_log2 = tl.load(
+            LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+        ) * LOG2E
         delta_tile = tl.load(
-            Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0
+            Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
         )
 
         dq_acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
 
         n_end = tl.minimum(T, max_q_pos + 1)
-        for n0 in range(0, n_end, BLOCK_N):
-            offs_n = n0 + tl.arange(0, BLOCK_N)
-            mask_n = offs_n < T
+        full_end = tl.minimum(T, min_q_pos + 1)
 
+        n0 = 0
+        # Fast path: strictly causal interior tiles (no per-element causal masking needed).
+        while n0 + BLOCK_N <= full_end:
+            offs_n_i64 = (n0 + tl.arange(0, BLOCK_N)).to(tl.int64)
             k_ptrs = (
-                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
             )
             v_ptrs = (
-                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
             )
-            k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
-            v_tile = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+            k_tile = tl.load(k_ptrs, mask=mask_d[None, :], other=0.0)
+            v_tile = tl.load(v_ptrs, mask=mask_d[None, :], other=0.0)
 
-            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale
-            causal = (offs_n[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
-            diff = tl.where(causal, qk - lse_tile[:, None], -1.0e9)
-            p = tl.where(causal, tl.exp(diff), 0.0)
+            qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+            p = tl.where(mask_m[:, None], tl.math.exp2(qk_log2 - lse_log2[:, None]), 0.0)
 
             dp = tl.dot(do_tile, tl.trans(v_tile), input_precision=INPUT_PRECISION)
             ds = (p * (dp - delta_tile[:, None]) * sm_scale).to(k_tile.dtype)
             dq_acc += tl.dot(ds, k_tile, input_precision=INPUT_PRECISION)
+            n0 += BLOCK_N
+
+        # Boundary / diagonal tiles requiring explicit causal masking.
+        while n0 < n_end:
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < T
+            offs_n_i64 = offs_n.to(tl.int64)
+
+            k_ptrs = (
+                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
+            )
+            v_ptrs = (
+                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
+            )
+            k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+            v_tile = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+
+            qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+            causal = (offs_n[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
+            diff = tl.where(causal, qk_log2 - lse_log2[:, None], -1.0e9)
+            p = tl.where(causal, tl.math.exp2(diff), 0.0)
+
+            dp = tl.dot(do_tile, tl.trans(v_tile), input_precision=INPUT_PRECISION)
+            ds = (p * (dp - delta_tile[:, None]) * sm_scale).to(k_tile.dtype)
+            dq_acc += tl.dot(ds, k_tile, input_precision=INPUT_PRECISION)
+            n0 += BLOCK_N
 
         dq_ptrs = (
-            dQ_ptr + b * stride_dqb + h_q * stride_dqh + offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd
+            dQ_ptr + b * stride_dqb + h_q * stride_dqh + offs_m_i64[:, None] * stride_dqm + offs_d_i64[None, :] * stride_dqd
         )
         tl.store(dq_ptrs, dq_acc.to(dQ_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_d[None, :])
 
@@ -371,8 +517,11 @@ def cdwb_flash_bwd_dq(
     dq_out = torch.empty_like(q_c)
 
     block_m = 64
-    block_n = 64
+    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
+    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
     block_d = max(16, triton.next_power_of_2(head_dim))
+    num_warps = 4
+    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
     grid = (triton.cdiv(m_u, block_m), bsz * h_q)
 
     _cdwb_flash_bwd_dq_kernel[grid](
@@ -412,11 +561,14 @@ def cdwb_flash_bwd_dq(
         h_q,
         h_q // h_kv,
         scale,
+        scale * _LOG2E,
         INPUT_PRECISION="ieee",
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
         HEAD_DIM=head_dim,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return dq_out
 
@@ -431,44 +583,68 @@ def flash_bwd_dkv_ref(
     sm_scale: Optional[float] = None,
     block_m: int = 64,
     block_n: int = 64,
+    pos_q: Optional[torch.Tensor] = None,
+    pos_kv: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Tiled float32 PyTorch reference for `cdwb_flash_bwd_dkv` on sorted active indices."""
-    bsz, h_q, h_kv, m_u, head_dim = _validate_dkv_inputs(
-        q_active, k_active, v_active, o_active, do_active, lse_active
+    """Tiled float32 PyTorch reference for `cdwb_flash_bwd_dkv` on sorted active indices.
+
+    Supports both square (`pos_q is None`, `m_q == m_kv`) and rectangular nested-cone
+    (`pos_q` and `pos_kv` provided, `m_q <= m_kv`) active blocks without zero-padding.
+    """
+    bsz, h_q, h_kv, m_q, m_kv, head_dim = _validate_dkv_inputs(
+        q_active, k_active, v_active, o_active, do_active, lse_active, pos_q=pos_q, pos_kv=pos_kv
     )
-    if m_u == 0:
-        return torch.empty_like(k_active), torch.empty_like(v_active)
+    if m_kv == 0 or m_q == 0:
+        return torch.zeros_like(k_active), torch.zeros_like(v_active)
 
     scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
     group_size = h_q // h_kv
+    dev = q_active.device
 
     delta = (do_active.float() * o_active.float()).sum(dim=-1)
     lse_f32 = lse_active.float()
 
-    dk_out = torch.zeros((bsz, h_kv, m_u, head_dim), dtype=torch.float32, device=k_active.device)
-    dv_out = torch.zeros((bsz, h_kv, m_u, head_dim), dtype=torch.float32, device=v_active.device)
+    dk_out = torch.zeros((bsz, h_kv, m_kv, head_dim), dtype=torch.float32, device=k_active.device)
+    dv_out = torch.zeros((bsz, h_kv, m_kv, head_dim), dtype=torch.float32, device=v_active.device)
 
-    with torch.autocast(device_type=q_active.device.type, enabled=False):
-        for j0 in range(0, m_u, block_n):
-            j1 = min(j0 + block_n, m_u)
+    pos_q_dev = pos_q.to(device=dev, dtype=torch.long) if pos_q is not None else None
+    pos_kv_dev = pos_kv.to(device=dev, dtype=torch.long) if pos_kv is not None else None
+
+    with torch.autocast(device_type=dev.type, enabled=False):
+        for j0 in range(0, m_kv, block_n):
+            j1 = min(j0 + block_n, m_kv)
             bn = j1 - j0
             k_blk = k_active[:, :, j0:j1, :].float().unsqueeze(2)  # [B, H_kv, 1, bn, D]
             v_blk = v_active[:, :, j0:j1, :].float().unsqueeze(2)
-            k_idx = torch.arange(j0, j1, device=q_active.device, dtype=torch.long)
+            k_pos_blk = (
+                pos_kv_dev[j0:j1]
+                if pos_kv_dev is not None
+                else torch.arange(j0, j1, device=dev, dtype=torch.long)
+            )
+            if pos_q_dev is not None:
+                m_start = int(torch.searchsorted(pos_q_dev, k_pos_blk[0], right=False).item())
+            else:
+                m_start = j0
+            if m_start >= m_q:
+                continue
 
             dk_acc = torch.zeros((bsz, h_kv, group_size, bn, head_dim), dtype=torch.float32, device=k_active.device)
             dv_acc = torch.zeros((bsz, h_kv, group_size, bn, head_dim), dtype=torch.float32, device=v_active.device)
 
-            for i0 in range(j0, m_u, block_m):
-                i1 = min(i0 + block_m, m_u)
+            for i0 in range(m_start, m_q, block_m):
+                i1 = min(i0 + block_m, m_q)
                 bm = i1 - i0
                 q_blk = q_active[:, :, i0:i1, :].float().view(bsz, h_kv, group_size, bm, head_dim)
                 do_blk = do_active[:, :, i0:i1, :].float().view(bsz, h_kv, group_size, bm, head_dim)
                 lse_blk = lse_f32[:, :, i0:i1].view(bsz, h_kv, group_size, bm, 1)
                 d_blk = delta[:, :, i0:i1].view(bsz, h_kv, group_size, bm, 1)
 
-                q_idx = torch.arange(i0, i1, device=q_active.device, dtype=torch.long)
-                causal = (k_idx.unsqueeze(0) <= q_idx.unsqueeze(1)).view(1, 1, 1, bm, bn)
+                q_pos_blk = (
+                    pos_q_dev[i0:i1]
+                    if pos_q_dev is not None
+                    else torch.arange(i0, i1, device=dev, dtype=torch.long)
+                )
+                causal = (k_pos_blk.unsqueeze(0) <= q_pos_blk.unsqueeze(1)).view(1, 1, 1, bm, bn)
 
                 scores = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * scale
                 diff = torch.where(causal, scores - lse_blk, torch.full_like(scores, -1.0e9))
@@ -528,29 +704,34 @@ if _HAS_TRITON:
         H_kv,
         GROUP_SIZE: tl.constexpr,
         sm_scale,
+        sm_scale_log2,
         INPUT_PRECISION: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
-        """Triton kernel for packed active-block dK/dV backward with GQA head reduction."""
+        """Triton kernel for square packed active-block dK/dV backward with GQA head reduction."""
+        LOG2E: tl.constexpr = 1.4426950408889634
         pid_n = tl.program_id(0)
         pid_bh = tl.program_id(1)
 
-        b = pid_bh // H_kv
-        h_kv = pid_bh % H_kv
+        b = (pid_bh // H_kv).to(tl.int64)
+        h_kv = (pid_bh % H_kv).to(tl.int64)
 
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_start = pid_n * BLOCK_N
+        offs_n = n_start + tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, BLOCK_D)
         mask_n = offs_n < M_u
         mask_d = offs_d < HEAD_DIM
+        offs_n_i64 = offs_n.to(tl.int64)
+        offs_d_i64 = offs_d.to(tl.int64)
 
         k_ptrs = (
-            K_ptr + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+            K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
         )
         v_ptrs = (
-            V_ptr + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+            V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
         )
         k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
         v_tile = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
@@ -558,49 +739,230 @@ if _HAS_TRITON:
         dk_acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
         dv_acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
 
-        m_start = pid_n * BLOCK_N
+        diag_end = tl.minimum(M_u, n_start + BLOCK_N)
         for g in range(0, GROUP_SIZE):
             h_q = h_kv * GROUP_SIZE + g
-            for m0 in range(m_start, M_u, BLOCK_M):
+            m0 = n_start
+            # Diagonal / boundary tiles where offs_n <= offs_m must be checked.
+            while m0 < diag_end:
                 offs_m = m0 + tl.arange(0, BLOCK_M)
                 mask_m = offs_m < M_u
+                offs_m_i64 = offs_m.to(tl.int64)
 
                 q_ptrs = (
-                    Q_ptr + b * stride_qb + h_q * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
+                    Q_ptr + b * stride_qb + h_q * stride_qh + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
                 )
                 do_ptrs = (
                     dO_ptr
                     + b * stride_dob
                     + h_q * stride_doh
-                    + offs_m[:, None] * stride_dom
-                    + offs_d[None, :] * stride_dod
+                    + offs_m_i64[:, None] * stride_dom
+                    + offs_d_i64[None, :] * stride_dod
                 )
                 q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
                 do_tile = tl.load(do_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
-                lse_tile = tl.load(
-                    LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0
-                )
+                lse_log2 = tl.load(
+                    LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+                ) * LOG2E
                 delta_tile = tl.load(
-                    Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0
+                    Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
                 )
 
-                qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale
+                qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
                 causal = (offs_n[None, :] <= offs_m[:, None]) & mask_m[:, None] & mask_n[None, :]
-                diff = tl.where(causal, qk - lse_tile[:, None], -1.0e9)
-                p = tl.where(causal, tl.exp(diff), 0.0)
+                diff = tl.where(causal, qk_log2 - lse_log2[:, None], -1.0e9)
+                p = tl.where(causal, tl.math.exp2(diff), 0.0)
 
                 dp = tl.dot(do_tile, tl.trans(v_tile), input_precision=INPUT_PRECISION)
                 ds = p * (dp - delta_tile[:, None]) * sm_scale
 
                 dv_acc += tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, input_precision=INPUT_PRECISION)
                 dk_acc += tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, input_precision=INPUT_PRECISION)
+                m0 += BLOCK_M
+
+            # Strictly causal interior tiles: offs_m >= m0 >= n_start + BLOCK_N > offs_n.
+            while m0 < M_u:
+                offs_m = m0 + tl.arange(0, BLOCK_M)
+                mask_m = offs_m < M_u
+                offs_m_i64 = offs_m.to(tl.int64)
+
+                q_ptrs = (
+                    Q_ptr + b * stride_qb + h_q * stride_qh + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
+                )
+                do_ptrs = (
+                    dO_ptr
+                    + b * stride_dob
+                    + h_q * stride_doh
+                    + offs_m_i64[:, None] * stride_dom
+                    + offs_d_i64[None, :] * stride_dod
+                )
+                q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+                do_tile = tl.load(do_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+
+                lse_log2 = tl.load(
+                    LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+                ) * LOG2E
+                delta_tile = tl.load(
+                    Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+                )
+
+                qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+                valid = mask_m[:, None] & mask_n[None, :]
+                p = tl.where(valid, tl.math.exp2(qk_log2 - lse_log2[:, None]), 0.0)
+
+                dp = tl.dot(do_tile, tl.trans(v_tile), input_precision=INPUT_PRECISION)
+                ds = p * (dp - delta_tile[:, None]) * sm_scale
+
+                dv_acc += tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, input_precision=INPUT_PRECISION)
+                dk_acc += tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, input_precision=INPUT_PRECISION)
+                m0 += BLOCK_M
 
         dk_ptrs = (
-            dK_ptr + b * stride_dkb + h_kv * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :] * stride_dkd
+            dK_ptr + b * stride_dkb + h_kv * stride_dkh + offs_n_i64[:, None] * stride_dkn + offs_d_i64[None, :] * stride_dkd
         )
         dv_ptrs = (
-            dV_ptr + b * stride_dvb + h_kv * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :] * stride_dvd
+            dV_ptr + b * stride_dvb + h_kv * stride_dvh + offs_n_i64[:, None] * stride_dvn + offs_d_i64[None, :] * stride_dvd
+        )
+        tl.store(dk_ptrs, dk_acc.to(dK_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_d[None, :])
+        tl.store(dv_ptrs, dv_acc.to(dV_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_d[None, :])
+
+    @triton.jit
+    def _cdwb_flash_bwd_dkv_rect_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        dO_ptr,
+        LSE_ptr,
+        Delta_ptr,
+        PosQ_ptr,
+        PosKV_ptr,
+        MStart_ptr,
+        dK_ptr,
+        dV_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qm,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_dob,
+        stride_doh,
+        stride_dom,
+        stride_dod,
+        stride_lb,
+        stride_lh,
+        stride_lm,
+        stride_dkb,
+        stride_dkh,
+        stride_dkn,
+        stride_dkd,
+        stride_dvb,
+        stride_dvh,
+        stride_dvn,
+        stride_dvd,
+        M_q,
+        M_kv,
+        H_kv,
+        GROUP_SIZE: tl.constexpr,
+        sm_scale,
+        sm_scale_log2,
+        INPUT_PRECISION: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        """Rectangular nested-cone dK/dV backward kernel (`M_q <= M_kv`, zero zero-padding)."""
+        LOG2E: tl.constexpr = 1.4426950408889634
+        pid_n = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+
+        b = (pid_bh // H_kv).to(tl.int64)
+        h_kv = (pid_bh % H_kv).to(tl.int64)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_n = offs_n < M_kv
+        mask_d = offs_d < HEAD_DIM
+        offs_n_i64 = offs_n.to(tl.int64)
+        offs_d_i64 = offs_d.to(tl.int64)
+
+        dk_acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+        dv_acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+
+        m_start = tl.load(MStart_ptr + pid_n)
+        if m_start < M_q:
+            k_pos = tl.load(PosKV_ptr + offs_n_i64, mask=mask_n, other=2147483647)
+            max_k_pos = tl.max(tl.where(mask_n, k_pos, -1), axis=0)
+
+            k_ptrs = (
+                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
+            )
+            v_ptrs = (
+                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
+            )
+            k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+            v_tile = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+
+            for g in range(0, GROUP_SIZE):
+                h_q = h_kv * GROUP_SIZE + g
+                m0 = m_start
+                while m0 < M_q:
+                    offs_m = m0 + tl.arange(0, BLOCK_M)
+                    mask_m = offs_m < M_q
+                    offs_m_i64 = offs_m.to(tl.int64)
+
+                    q_pos = tl.load(PosQ_ptr + offs_m_i64, mask=mask_m, other=-1)
+                    min_q_pos = tl.min(tl.where(mask_m, q_pos, 2147483647), axis=0)
+
+                    q_ptrs = (
+                        Q_ptr + b * stride_qb + h_q * stride_qh + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
+                    )
+                    do_ptrs = (
+                        dO_ptr
+                        + b * stride_dob
+                        + h_q * stride_doh
+                        + offs_m_i64[:, None] * stride_dom
+                        + offs_d_i64[None, :] * stride_dod
+                    )
+                    q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+                    do_tile = tl.load(do_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+
+                    lse_log2 = tl.load(
+                        LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+                    ) * LOG2E
+                    delta_tile = tl.load(
+                        Delta_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, mask=mask_m, other=0.0
+                    )
+
+                    qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+                    if min_q_pos >= max_k_pos:
+                        valid = mask_m[:, None] & mask_n[None, :]
+                        p = tl.where(valid, tl.math.exp2(qk_log2 - lse_log2[:, None]), 0.0)
+                    else:
+                        causal = (k_pos[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
+                        diff = tl.where(causal, qk_log2 - lse_log2[:, None], -1.0e9)
+                        p = tl.where(causal, tl.math.exp2(diff), 0.0)
+
+                    dp = tl.dot(do_tile, tl.trans(v_tile), input_precision=INPUT_PRECISION)
+                    ds = p * (dp - delta_tile[:, None]) * sm_scale
+
+                    dv_acc += tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, input_precision=INPUT_PRECISION)
+                    dk_acc += tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, input_precision=INPUT_PRECISION)
+                    m0 += BLOCK_M
+
+        dk_ptrs = (
+            dK_ptr + b * stride_dkb + h_kv * stride_dkh + offs_n_i64[:, None] * stride_dkn + offs_d_i64[None, :] * stride_dkd
+        )
+        dv_ptrs = (
+            dV_ptr + b * stride_dvb + h_kv * stride_dvh + offs_n_i64[:, None] * stride_dvn + offs_d_i64[None, :] * stride_dvd
         )
         tl.store(dk_ptrs, dk_acc.to(dK_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_d[None, :])
         tl.store(dv_ptrs, dv_acc.to(dV_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_d[None, :])
@@ -615,20 +977,26 @@ def cdwb_flash_bwd_dkv(
     lse_active: torch.Tensor,
     sm_scale: Optional[float] = None,
     backend: str = "auto",
+    pos_q: Optional[torch.Tensor] = None,
+    pos_kv: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute packed `(dK_active, dV_active)` for active tokens."""
+    """Compute packed `(dK_active, dV_active)` for active tokens.
+
+    Supports both square (`pos_q is None`, `M_q == M_kv`) and rectangular nested-cone
+    (`pos_q` and `pos_kv` provided, sorted increasing, `M_q <= M_kv`) active blocks.
+    """
     if backend not in ("auto", "triton", "ref"):
         raise ValueError(f"Unknown backend {backend!r}")
 
-    bsz, h_q, h_kv, m_u, head_dim = _validate_dkv_inputs(
-        q_active, k_active, v_active, o_active, do_active, lse_active
+    bsz, h_q, h_kv, m_q, m_kv, head_dim = _validate_dkv_inputs(
+        q_active, k_active, v_active, o_active, do_active, lse_active, pos_q=pos_q, pos_kv=pos_kv
     )
 
     use_triton = backend == "triton" or (backend == "auto" and _HAS_TRITON and q_active.is_cuda)
     if backend == "triton" and not (_HAS_TRITON and q_active.is_cuda):
         raise RuntimeError("backend='triton' requires CUDA and an installed `triton` package.")
 
-    if not use_triton or m_u == 0:
+    if not use_triton or m_kv == 0 or m_q == 0:
         return flash_bwd_dkv_ref(
             q_active=q_active,
             k_active=k_active,
@@ -637,6 +1005,8 @@ def cdwb_flash_bwd_dkv(
             do_active=do_active,
             lse_active=lse_active,
             sm_scale=sm_scale,
+            pos_q=pos_q,
+            pos_kv=pos_kv,
         )
 
     scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
@@ -650,20 +1020,373 @@ def cdwb_flash_bwd_dkv(
     dk_out = torch.empty_like(k_c)
     dv_out = torch.empty_like(v_c)
 
+    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
     block_m = 64
     block_n = 64
     block_d = max(16, triton.next_power_of_2(head_dim))
-    grid = (triton.cdiv(m_u, block_n), bsz * h_kv)
+    num_warps = 4
+    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
+    grid = (triton.cdiv(m_kv, block_n), bsz * h_kv)
 
-    _cdwb_flash_bwd_dkv_kernel[grid](
+    if pos_q is None:
+        _cdwb_flash_bwd_dkv_kernel[grid](
+            q_c,
+            k_c,
+            v_c,
+            do_c,
+            lse_c,
+            delta_c,
+            dk_out,
+            dv_out,
+            q_c.stride(0),
+            q_c.stride(1),
+            q_c.stride(2),
+            q_c.stride(3),
+            k_c.stride(0),
+            k_c.stride(1),
+            k_c.stride(2),
+            k_c.stride(3),
+            v_c.stride(0),
+            v_c.stride(1),
+            v_c.stride(2),
+            v_c.stride(3),
+            do_c.stride(0),
+            do_c.stride(1),
+            do_c.stride(2),
+            do_c.stride(3),
+            lse_c.stride(0),
+            lse_c.stride(1),
+            lse_c.stride(2),
+            dk_out.stride(0),
+            dk_out.stride(1),
+            dk_out.stride(2),
+            dk_out.stride(3),
+            dv_out.stride(0),
+            dv_out.stride(1),
+            dv_out.stride(2),
+            dv_out.stride(3),
+            m_kv,
+            h_kv,
+            GROUP_SIZE=h_q // h_kv,
+            sm_scale=scale,
+            sm_scale_log2=scale * _LOG2E,
+            INPUT_PRECISION="ieee",
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            HEAD_DIM=head_dim,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    else:
+        assert pos_kv is not None
+        pos_q_long = pos_q.to(device=q_active.device, dtype=torch.long).contiguous()
+        pos_kv_long = pos_kv.to(device=q_active.device, dtype=torch.long).contiguous()
+        block_starts = pos_kv_long[::block_n].contiguous()
+        m_start_per_block = torch.searchsorted(pos_q_long, block_starts, right=False).to(dtype=torch.int32).contiguous()
+        pos_q_i32 = pos_q_long.to(dtype=torch.int32).contiguous()
+        pos_kv_i32 = pos_kv_long.to(dtype=torch.int32).contiguous()
+        _cdwb_flash_bwd_dkv_rect_kernel[grid](
+            q_c,
+            k_c,
+            v_c,
+            do_c,
+            lse_c,
+            delta_c,
+            pos_q_i32,
+            pos_kv_i32,
+            m_start_per_block,
+            dk_out,
+            dv_out,
+            q_c.stride(0),
+            q_c.stride(1),
+            q_c.stride(2),
+            q_c.stride(3),
+            k_c.stride(0),
+            k_c.stride(1),
+            k_c.stride(2),
+            k_c.stride(3),
+            v_c.stride(0),
+            v_c.stride(1),
+            v_c.stride(2),
+            v_c.stride(3),
+            do_c.stride(0),
+            do_c.stride(1),
+            do_c.stride(2),
+            do_c.stride(3),
+            lse_c.stride(0),
+            lse_c.stride(1),
+            lse_c.stride(2),
+            dk_out.stride(0),
+            dk_out.stride(1),
+            dk_out.stride(2),
+            dk_out.stride(3),
+            dv_out.stride(0),
+            dv_out.stride(1),
+            dv_out.stride(2),
+            dv_out.stride(3),
+            m_q,
+            m_kv,
+            h_kv,
+            GROUP_SIZE=h_q // h_kv,
+            sm_scale=scale,
+            sm_scale_log2=scale * _LOG2E,
+            INPUT_PRECISION="ieee",
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            HEAD_DIM=head_dim,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    return dk_out.to(dtype=k_active.dtype), dv_out.to(dtype=v_active.dtype)
+
+
+def flash_fwd_active_ref(
+    q_active: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    pos_q: torch.Tensor,
+    sm_scale: Optional[float] = None,
+    block_m: int = 64,
+    block_n: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Tiled float32 PyTorch reference computing exact causal `(o_active, lse_active)`
+    for active queries `q_active [B, H_q, M_q, D]` at positions `pos_q` against `k_all, v_all`.
+    """
+    bsz, h_q, m_q, head_dim = q_active.shape
+    _, h_kv, seq_len, _ = k_all.shape
+    if m_q == 0:
+        return (
+            torch.empty_like(q_active),
+            torch.empty((bsz, h_q, 0), dtype=torch.float32, device=q_active.device),
+        )
+    scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+    pos = pos_q.to(device=q_active.device, dtype=torch.long)
+    group_size = h_q // h_kv
+    o_out = torch.empty((bsz, h_q, m_q, head_dim), dtype=torch.float32, device=q_active.device)
+    lse_out = torch.empty((bsz, h_q, m_q), dtype=torch.float32, device=q_active.device)
+
+    with torch.autocast(device_type=q_active.device.type, enabled=False):
+        for i0 in range(0, m_q, block_m):
+            i1 = min(i0 + block_m, m_q)
+            bm = i1 - i0
+            q_pos_blk = pos[i0:i1]
+            n_limit = min(seq_len, int(q_pos_blk.max().item()) + 1)
+            q_blk = q_active[:, :, i0:i1, :].float().view(bsz, h_kv, group_size, bm, head_dim)
+            m_acc = torch.full(
+                (bsz, h_kv, group_size, bm), float("-inf"), dtype=torch.float32, device=q_active.device
+            )
+            l_acc = torch.zeros(
+                (bsz, h_kv, group_size, bm), dtype=torch.float32, device=q_active.device
+            )
+            o_acc = torch.zeros_like(q_blk)
+
+            for j0 in range(0, n_limit, block_n):
+                j1 = min(j0 + block_n, n_limit)
+                k_blk = k_all[:, :, j0:j1, :].float().unsqueeze(2)
+                v_blk = v_all[:, :, j0:j1, :].float().unsqueeze(2)
+                scores = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * scale
+                k_idx = torch.arange(j0, j1, device=q_active.device, dtype=torch.long)
+                causal = (k_idx.unsqueeze(0) <= q_pos_blk.unsqueeze(1)).view(1, 1, 1, bm, j1 - j0)
+                scores = scores.masked_fill(~causal, float("-inf"))
+                blk_max = scores.max(dim=-1).values
+                new_m = torch.maximum(m_acc, blk_max)
+                safe_new_m = torch.where(torch.isfinite(new_m), new_m, torch.zeros_like(new_m))
+                alpha = torch.where(
+                    torch.isfinite(m_acc), torch.exp(m_acc - safe_new_m), torch.zeros_like(m_acc)
+                )
+                p = torch.where(causal, torch.exp(scores - safe_new_m.unsqueeze(-1)), torch.zeros_like(scores))
+                o_acc = o_acc * alpha.unsqueeze(-1) + torch.matmul(p, v_blk)
+                l_acc = l_acc * alpha + p.sum(dim=-1)
+                m_acc = new_m
+
+            o_out[:, :, i0:i1, :] = (o_acc / l_acc.clamp(min=1e-38).unsqueeze(-1)).view(bsz, h_q, bm, head_dim)
+            lse_out[:, :, i0:i1] = (m_acc + torch.log(l_acc.clamp(min=1e-38))).view(bsz, h_q, bm)
+
+    return o_out.to(dtype=q_active.dtype), lse_out
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _cdwb_flash_fwd_active_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        PosQ_ptr,
+        O_ptr,
+        LSE_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qm,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_ob,
+        stride_oh,
+        stride_om,
+        stride_od,
+        stride_lb,
+        stride_lh,
+        stride_lm,
+        M_q,
+        T,
+        H_q,
+        GROUP_SIZE,
+        sm_scale_log2,
+        INPUT_PRECISION: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        """Fused online-softmax causal forward for active queries `Q[M_q]` against `K[T], V[T]`."""
+        LN2: tl.constexpr = 0.6931471805599453
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+
+        b = (pid_bh // H_q).to(tl.int64)
+        h_q = (pid_bh % H_q).to(tl.int64)
+        h_kv = h_q // GROUP_SIZE
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_m = offs_m < M_q
+        mask_d = offs_d < HEAD_DIM
+        offs_m_i64 = offs_m.to(tl.int64)
+        offs_d_i64 = offs_d.to(tl.int64)
+
+        q_pos = tl.load(PosQ_ptr + offs_m_i64, mask=mask_m, other=-1)
+        max_q = tl.max(q_pos, axis=0)
+        min_q = tl.min(tl.where(mask_m, q_pos, T), axis=0)
+        n_end = tl.minimum(T, max_q + 1)
+        full_end = tl.minimum(T, min_q + 1)
+
+        q_ptrs = (
+            Q_ptr + b * stride_qb + h_q * stride_qh + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
+        )
+        q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        o_acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+
+        n0 = 0
+        while n0 + BLOCK_N <= full_end:
+            offs_n_i64 = (n0 + tl.arange(0, BLOCK_N)).to(tl.int64)
+            k_ptrs = (
+                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
+            )
+            v_ptrs = (
+                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
+            )
+            k_tile = tl.load(k_ptrs, mask=mask_d[None, :], other=0.0)
+            v_tile = tl.load(v_ptrs, mask=mask_d[None, :], other=0.0)
+
+            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+            tile_max = tl.max(qk, axis=1)
+            new_m = tl.maximum(m_i, tile_max)
+            has_old = m_i != -float("inf")
+            has_new = new_m != -float("inf")
+            safe_new_m = tl.where(has_new, new_m, 0.0)
+            alpha = tl.where(has_old, tl.math.exp2(m_i - safe_new_m), 0.0)
+            p = tl.math.exp2(qk - safe_new_m[:, None])
+
+            o_acc = o_acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, input_precision=INPUT_PRECISION)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = new_m
+            n0 += BLOCK_N
+
+        while n0 < n_end:
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < T
+            offs_n_i64 = offs_n.to(tl.int64)
+            k_ptrs = (
+                K_ptr + b * stride_kb + h_kv * stride_kh + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
+            )
+            v_ptrs = (
+                V_ptr + b * stride_vb + h_kv * stride_vh + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd
+            )
+            k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+            v_tile = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+
+            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+            causal = (offs_n[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
+            qk_masked = tl.where(causal, qk, -float("inf"))
+
+            tile_max = tl.max(qk_masked, axis=1)
+            new_m = tl.maximum(m_i, tile_max)
+            has_old = m_i != -float("inf")
+            has_new = new_m != -float("inf")
+            safe_new_m = tl.where(has_new, new_m, 0.0)
+            alpha = tl.where(has_old, tl.math.exp2(m_i - safe_new_m), 0.0)
+            p = tl.where(causal, tl.math.exp2(qk_masked - safe_new_m[:, None]), 0.0)
+
+            o_acc = o_acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, input_precision=INPUT_PRECISION)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = new_m
+            n0 += BLOCK_N
+
+        o_final = o_acc / tl.maximum(l_i[:, None], 1.0e-38)
+        lse_nat = m_i * LN2 + tl.log(tl.maximum(l_i, 1.0e-38))
+
+        o_ptrs = (
+            O_ptr + b * stride_ob + h_q * stride_oh + offs_m_i64[:, None] * stride_om + offs_d_i64[None, :] * stride_od
+        )
+        tl.store(o_ptrs, o_final.to(O_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_d[None, :])
+        tl.store(LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm, lse_nat, mask=mask_m)
+
+
+def cdwb_flash_fwd_active(
+    q_active: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    pos_q: torch.Tensor,
+    sm_scale: Optional[float] = None,
+    backend: str = "auto",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute causal `(o_active, lse_active)` strictly on active queries `pos_q` against `k_all, v_all`."""
+    if backend not in ("auto", "triton", "ref"):
+        raise ValueError(f"Unknown backend {backend!r}")
+    bsz, h_q, m_q, head_dim = q_active.shape
+    _, h_kv, seq_len, _ = k_all.shape
+    use_triton = backend == "triton" or (backend == "auto" and _HAS_TRITON and q_active.is_cuda)
+    if backend == "triton" and not (_HAS_TRITON and q_active.is_cuda):
+        raise RuntimeError("backend='triton' requires CUDA and an installed `triton` package.")
+
+    if not use_triton or m_q == 0 or q_active.dtype == torch.float64:
+        return flash_fwd_active_ref(q_active, k_all, v_all, pos_q, sm_scale=sm_scale)
+
+    scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+    q_c = q_active.contiguous()
+    k_c = k_all.to(dtype=q_c.dtype).contiguous()
+    v_c = v_all.to(dtype=q_c.dtype).contiguous()
+    pos_c = pos_q.to(device=q_active.device, dtype=torch.int32).contiguous()
+    o_out = torch.empty_like(q_c)
+    lse_out = torch.empty((bsz, h_q, m_q), dtype=torch.float32, device=q_active.device)
+
+    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
+    block_m = 64
+    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    num_warps = 4
+    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
+    grid = (triton.cdiv(m_q, block_m), bsz * h_q)
+
+    _cdwb_flash_fwd_active_kernel[grid](
         q_c,
         k_c,
         v_c,
-        do_c,
-        lse_c,
-        delta_c,
-        dk_out,
-        dv_out,
+        pos_c,
+        o_out,
+        lse_out,
         q_c.stride(0),
         q_c.stride(1),
         q_c.stride(2),
@@ -676,32 +1399,27 @@ def cdwb_flash_bwd_dkv(
         v_c.stride(1),
         v_c.stride(2),
         v_c.stride(3),
-        do_c.stride(0),
-        do_c.stride(1),
-        do_c.stride(2),
-        do_c.stride(3),
-        lse_c.stride(0),
-        lse_c.stride(1),
-        lse_c.stride(2),
-        dk_out.stride(0),
-        dk_out.stride(1),
-        dk_out.stride(2),
-        dk_out.stride(3),
-        dv_out.stride(0),
-        dv_out.stride(1),
-        dv_out.stride(2),
-        dv_out.stride(3),
-        m_u,
-        h_kv,
-        GROUP_SIZE=h_q // h_kv,
-        sm_scale=scale,
+        o_out.stride(0),
+        o_out.stride(1),
+        o_out.stride(2),
+        o_out.stride(3),
+        lse_out.stride(0),
+        lse_out.stride(1),
+        lse_out.stride(2),
+        m_q,
+        seq_len,
+        h_q,
+        h_q // h_kv,
+        scale * _LOG2E,
         INPUT_PRECISION="ieee",
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
         HEAD_DIM=head_dim,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
-    return dk_out.to(dtype=k_active.dtype), dv_out.to(dtype=v_active.dtype)
+    return o_out, lse_out
 
 
 _FUSED_LSE_IMPL_CACHE: dict[tuple[str, torch.dtype, int, int, int], str] = {}

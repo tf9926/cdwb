@@ -450,9 +450,9 @@ if _HAS_TRITON:
         stride_on,
         M_q,
         T,
-        H_q,
-        GROUP_SIZE,
-        sm_scale,
+        H_kv,
+        GROUP_SIZE: tl.constexpr,
+        sm_scale_log2,
         norm_factor,
         HAS_QW: tl.constexpr,
         INPUT_PRECISION: tl.constexpr,
@@ -461,25 +461,30 @@ if _HAS_TRITON:
         BLOCK_D: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
-        """Triton kernel: each program owns one (batch, head_q, key_block) tile."""
+        """GQA-grouped Triton kernel: each program owns one (batch, head_kv, key_block) tile,
+        loading K once across all `GROUP_SIZE` query heads and skipping strictly non-causal Q blocks.
+        """
+        LOG2E: tl.constexpr = 1.4426950408889634
         pid_n = tl.program_id(0)
         pid_bh = tl.program_id(1)
 
-        b = pid_bh // H_q
-        h_q = pid_bh % H_q
-        h_kv = h_q // GROUP_SIZE
+        b = (pid_bh // H_kv).to(tl.int64)
+        h_kv = (pid_bh % H_kv).to(tl.int64)
 
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_start = pid_n * BLOCK_N
+        offs_n = n_start + tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, BLOCK_D)
         mask_n = offs_n < T
         mask_d = offs_d < HEAD_DIM
+        offs_n_i64 = offs_n.to(tl.int64)
+        offs_d_i64 = offs_d.to(tl.int64)
 
         k_ptrs = (
             K_ptr
             + b * stride_kb
             + h_kv * stride_kh
-            + offs_n[:, None] * stride_kn
-            + offs_d[None, :] * stride_kd
+            + offs_n_i64[:, None] * stride_kn
+            + offs_d_i64[None, :] * stride_kd
         )
         k_tile = tl.load(k_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
 
@@ -488,30 +493,45 @@ if _HAS_TRITON:
         for m0 in range(0, M_q, BLOCK_M):
             offs_m = m0 + tl.arange(0, BLOCK_M)
             mask_m = offs_m < M_q
-            q_pos = tl.load(QPos_ptr + offs_m, mask=mask_m, other=-1)
+            offs_m_i64 = offs_m.to(tl.int64)
+            q_pos = tl.load(QPos_ptr + offs_m_i64, mask=mask_m, other=-1)
 
-            q_ptrs = (
-                Q_ptr
-                + b * stride_qb
-                + h_q * stride_qh
-                + offs_m[:, None] * stride_qm
-                + offs_d[None, :] * stride_qd
-            )
-            q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+            # Skip query block entirely when every query position precedes this key block.
+            max_q_blk = tl.max(q_pos, axis=0)
+            if max_q_blk >= n_start:
+                min_q_blk = tl.min(tl.where(mask_m, q_pos, T), axis=0)
+                n_blk_last = tl.minimum(T - 1, n_start + BLOCK_N - 1)
+                is_interior = min_q_blk >= n_blk_last
+                if HAS_QW:
+                    qw_tile = tl.load(QW_ptr + offs_m_i64, mask=mask_m, other=0.0)
 
-            lse_ptrs = LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m * stride_lm
-            lse_tile = tl.load(lse_ptrs, mask=mask_m, other=0.0)
+                for g in range(0, GROUP_SIZE):
+                    h_q = h_kv * GROUP_SIZE + g
+                    q_ptrs = (
+                        Q_ptr
+                        + b * stride_qb
+                        + h_q * stride_qh
+                        + offs_m_i64[:, None] * stride_qm
+                        + offs_d_i64[None, :] * stride_qd
+                    )
+                    q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
-            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale
-            causal = (offs_n[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
-            diff = tl.where(causal, qk - lse_tile[:, None], -1.0e9)
-            p = tl.where(causal, tl.exp(diff), 0.0)
-            if HAS_QW:
-                qw_tile = tl.load(QW_ptr + offs_m, mask=mask_m, other=0.0)
-                p = p * qw_tile[:, None]
-            acc += tl.sum(p, axis=0)
+                    lse_ptrs = LSE_ptr + b * stride_lb + h_q * stride_lh + offs_m_i64 * stride_lm
+                    lse_log2 = tl.load(lse_ptrs, mask=mask_m, other=0.0) * LOG2E
 
-        out_ptrs = Out_ptr + b * stride_ob + offs_n * stride_on
+                    qk_log2 = tl.dot(q_tile, tl.trans(k_tile), input_precision=INPUT_PRECISION) * sm_scale_log2
+                    if is_interior:
+                        valid = mask_m[:, None] & mask_n[None, :]
+                        p = tl.where(valid, tl.math.exp2(qk_log2 - lse_log2[:, None]), 0.0)
+                    else:
+                        causal = (offs_n[None, :] <= q_pos[:, None]) & mask_m[:, None] & mask_n[None, :]
+                        diff = tl.where(causal, qk_log2 - lse_log2[:, None], -1.0e9)
+                        p = tl.where(causal, tl.math.exp2(diff), 0.0)
+                    if HAS_QW:
+                        p = p * qw_tile[:, None]
+                    acc += tl.sum(p, axis=0)
+
+        out_ptrs = Out_ptr + b * stride_ob + offs_n_i64 * stride_on
         tl.atomic_add(out_ptrs, acc * norm_factor, mask=mask_n)
 
 
@@ -606,10 +626,14 @@ def cdwb_harvest_anchors(
         return out
 
     block_m = 64
-    block_n = 64
+    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
+    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
     block_d = max(16, triton.next_power_of_2(head_dim))
-    input_precision = "ieee" if q_c.dtype == torch.float32 else "ieee"
-    grid = (triton.cdiv(n_limit, block_n), bsz * h_q)
+    num_warps = 4
+    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
+    input_precision = "ieee"
+    grid = (triton.cdiv(n_limit, block_n), bsz * h_kv)
+    log2e = 1.4426950408889634
 
     _cdwb_harvest_anchors_kernel[grid](
         q_c,
@@ -633,15 +657,17 @@ def cdwb_harvest_anchors(
         out.stride(1),
         m_q,
         seq_len,
-        h_q,
-        h_q // h_kv,
-        scale,
-        float(layer_weight) / float(h_q),
+        h_kv,
+        GROUP_SIZE=h_q // h_kv,
+        sm_scale_log2=scale * log2e,
+        norm_factor=float(layer_weight) / float(h_q),
         HAS_QW=has_qw,
         INPUT_PRECISION=input_precision,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
         HEAD_DIM=head_dim,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out

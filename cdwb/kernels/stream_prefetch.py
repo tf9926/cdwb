@@ -20,17 +20,31 @@ import torch
 
 @dataclass
 class _OffloadedEntry:
-    k_cpu: torch.Tensor
-    v_cpu: torch.Tensor
+    tensors_cpu: Tuple[torch.Tensor, ...]
     nbytes: int
     d2h_event: Optional[torch.cuda.Event] = None
+
+    @property
+    def k_cpu(self) -> torch.Tensor:
+        return self.tensors_cpu[0]
+
+    @property
+    def v_cpu(self) -> torch.Tensor:
+        return self.tensors_cpu[1]
 
 
 @dataclass
 class _PrefetchedEntry:
-    k_dev: torch.Tensor
-    v_dev: torch.Tensor
+    tensors_dev: Tuple[torch.Tensor, ...]
     h2d_event: Optional[torch.cuda.Event] = None
+
+    @property
+    def k_dev(self) -> torch.Tensor:
+        return self.tensors_dev[0]
+
+    @property
+    def v_dev(self) -> torch.Tensor:
+        return self.tensors_dev[1]
 
 
 class OffloadLease:
@@ -50,6 +64,15 @@ class OffloadLease:
             )
         self._consumed = True
         return self.prefetcher.fetch(self.handle, auto_prefetch_prev=auto_prefetch_prev)
+
+    def fetch_tensors(self, auto_prefetch_prev: bool = True) -> Tuple[torch.Tensor, ...]:
+        if self._consumed:
+            raise RuntimeError(
+                f"Offload handle {self.handle} was already consumed by an earlier backward pass "
+                "(retain_graph=True is not supported with stream_cpu offloading)."
+            )
+        self._consumed = True
+        return self.prefetcher.fetch_tensors(self.handle, auto_prefetch_prev=auto_prefetch_prev)
 
 
 class CDWBStreamPrefetcher:
@@ -90,6 +113,11 @@ class CDWBStreamPrefetcher:
         handle = self.offload(k_inact, v_inact)
         return OffloadLease(self, handle)
 
+    def offload_tensors_lease(self, tensors: Tuple[torch.Tensor, ...]) -> OffloadLease:
+        """Offload an arbitrary tuple of detached tensors and return a GC-bound `OffloadLease`."""
+        handle = self.offload_tensors(tensors)
+        return OffloadLease(self, handle)
+
     def release(self, handle: int) -> None:
         """Release any unconsumed host/device buffers for `handle` (e.g., on lease GC)."""
         self._offloaded.pop(handle, None)
@@ -102,48 +130,48 @@ class CDWBStreamPrefetcher:
         """Total bytes currently held in offloaded CPU buffers owned by this prefetcher."""
         return sum(entry.nbytes for entry in self._offloaded.values())
 
-    def offload(self, k_inact: torch.Tensor, v_inact: torch.Tensor) -> int:
-        """Offload detached inactive KV to host memory and return a unique invocation handle."""
+    def offload_tensors(self, tensors: Tuple[torch.Tensor, ...]) -> int:
+        """Offload a tuple of detached tensors to host memory and return a unique handle."""
         handle = self._next_handle
         self._next_handle += 1
         self._order.append(handle)
         self.num_offloads += 1
 
-        nbytes = (
-            k_inact.numel() * k_inact.element_size() + v_inact.numel() * v_inact.element_size()
-        )
+        nbytes = sum(t.numel() * t.element_size() for t in tensors)
 
         if not self.enabled:
-            # Disabled mode: keep tensors on their original device with no async transfer.
             self._prefetched[handle] = _PrefetchedEntry(
-                k_dev=k_inact.detach(), v_dev=v_inact.detach(), h2d_event=None
+                tensors_dev=tuple(t.detach() for t in tensors), h2d_event=None
             )
             return handle
 
         if self._is_cuda and self._d2h_stream is not None:
             compute_done = torch.cuda.Event()
             compute_done.record(torch.cuda.current_stream(self.device))
+            cpu_list: list[torch.Tensor] = []
             with torch.cuda.stream(self._d2h_stream):
                 self._d2h_stream.wait_event(compute_done)
-                k_cpu = torch.empty(k_inact.shape, dtype=k_inact.dtype, device="cpu", pin_memory=True)
-                v_cpu = torch.empty(v_inact.shape, dtype=v_inact.dtype, device="cpu", pin_memory=True)
-                k_cpu.copy_(k_inact, non_blocking=True)
-                v_cpu.copy_(v_inact, non_blocking=True)
-                k_inact.record_stream(self._d2h_stream)
-                v_inact.record_stream(self._d2h_stream)
+                for t in tensors:
+                    t_cpu = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+                    t_cpu.copy_(t, non_blocking=True)
+                    t.record_stream(self._d2h_stream)
+                    cpu_list.append(t_cpu)
                 d2h_done = torch.cuda.Event()
                 d2h_done.record(self._d2h_stream)
             self._offloaded[handle] = _OffloadedEntry(
-                k_cpu=k_cpu, v_cpu=v_cpu, nbytes=nbytes, d2h_event=d2h_done
+                tensors_cpu=tuple(cpu_list), nbytes=nbytes, d2h_event=d2h_done
             )
         else:
             self._offloaded[handle] = _OffloadedEntry(
-                k_cpu=k_inact.detach().to("cpu"),
-                v_cpu=v_inact.detach().to("cpu"),
+                tensors_cpu=tuple(t.detach().to("cpu") for t in tensors),
                 nbytes=nbytes,
                 d2h_event=None,
             )
         return handle
+
+    def offload(self, k_inact: torch.Tensor, v_inact: torch.Tensor) -> int:
+        """Offload detached inactive KV to host memory and return a unique invocation handle."""
+        return self.offload_tensors((k_inact, v_inact))
 
     def prefetch(self, handle: int) -> bool:
         """Start an async H2D prefetch for `handle`, enforcing `max_prefetched` residency bound."""
@@ -160,21 +188,21 @@ class CDWBStreamPrefetcher:
             with torch.cuda.stream(self._h2d_stream):
                 if entry.d2h_event is not None:
                     self._h2d_stream.wait_event(entry.d2h_event)
-                k_dev = entry.k_cpu.to(device=self.device, non_blocking=True)
-                v_dev = entry.v_cpu.to(device=self.device, non_blocking=True)
+                dev_tensors = tuple(
+                    t_cpu.to(device=self.device, non_blocking=True) for t_cpu in entry.tensors_cpu
+                )
                 h2d_done = torch.cuda.Event()
                 h2d_done.record(self._h2d_stream)
-            self._prefetched[handle] = _PrefetchedEntry(k_dev=k_dev, v_dev=v_dev, h2d_event=h2d_done)
+            self._prefetched[handle] = _PrefetchedEntry(tensors_dev=dev_tensors, h2d_event=h2d_done)
         else:
             self._prefetched[handle] = _PrefetchedEntry(
-                k_dev=entry.k_cpu.to(device=self.device),
-                v_dev=entry.v_cpu.to(device=self.device),
+                tensors_dev=tuple(t_cpu.to(device=self.device) for t_cpu in entry.tensors_cpu),
                 h2d_event=None,
             )
         return True
 
-    def fetch(self, handle: int, auto_prefetch_prev: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Retrieve `(k_inact, v_inact)` on `self.device`, release host storage, and optionally
+    def fetch_tensors(self, handle: int, auto_prefetch_prev: bool = True) -> Tuple[torch.Tensor, ...]:
+        """Retrieve offloaded tensor tuple on `self.device`, release host storage, and optionally
         prefetch the immediately preceding active handle in LIFO order.
         """
         if handle in self._prefetched:
@@ -187,16 +215,17 @@ class CDWBStreamPrefetcher:
             if self._is_cuda and pref.h2d_event is not None:
                 cur = torch.cuda.current_stream(self.device)
                 cur.wait_event(pref.h2d_event)
-                pref.k_dev.record_stream(cur)
-                pref.v_dev.record_stream(cur)
-            k_dev, v_dev = pref.k_dev, pref.v_dev
+                for t in pref.tensors_dev:
+                    t.record_stream(cur)
+            dev_tensors = pref.tensors_dev
         elif handle in self._offloaded:
             entry = self._offloaded.pop(handle)
             self.num_sync_fetches += 1
             if self._is_cuda and entry.d2h_event is not None:
                 torch.cuda.current_stream(self.device).wait_event(entry.d2h_event)
-            k_dev = entry.k_cpu.to(device=self.device, non_blocking=self._is_cuda)
-            v_dev = entry.v_cpu.to(device=self.device, non_blocking=self._is_cuda)
+            dev_tensors = tuple(
+                t_cpu.to(device=self.device, non_blocking=self._is_cuda) for t_cpu in entry.tensors_cpu
+            )
         elif 0 <= handle < self._next_handle:
             raise RuntimeError(
                 f"Offload handle {handle} was already consumed or released "
@@ -209,7 +238,14 @@ class CDWBStreamPrefetcher:
         if auto_prefetch_prev and self.enabled and prev_handle is not None:
             self.prefetch(prev_handle)
 
-        return k_dev, v_dev
+        return dev_tensors
+
+    def fetch(self, handle: int, auto_prefetch_prev: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Retrieve `(k_inact, v_inact)` on `self.device`, release host storage, and optionally
+        prefetch the immediately preceding active handle in LIFO order.
+        """
+        tensors = self.fetch_tensors(handle, auto_prefetch_prev=auto_prefetch_prev)
+        return tensors[0], tensors[1]
 
     def _find_and_prune_prev(self, handle: int) -> Optional[int]:
         """Find the previous unconsumed handle in LIFO order and prune completed entries."""

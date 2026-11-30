@@ -58,15 +58,23 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from cdwb.lora import DEFAULT_LORA_TARGETS, attach_lora
 from scripts import benchmark_kernels as bk
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 RESULTS_FILENAME = "scaling_sweep.json"
 PLOT_FILENAME = "scaling_sweep.png"
 
-DENSE_MODES = ("dense_nockpt", "dense_full_ckpt")
+DENSE_MODES = (
+    "dense_nockpt",
+    "dense_full_ckpt",
+    "dense_partial_ckpt_50",
+    "dense_full_ckpt_compiled",
+    "dense_partial_ckpt_50_compiled",
+    "dense_nockpt_compiled",
+)
 CANONICAL_CDWB_MODES = ("cdwb_exact", "cdwb_resident_fp8", "cdwb_stream_cpu")
-CANONICAL_MODES = (*DENSE_MODES, *CANONICAL_CDWB_MODES)
+CANONICAL_MODES = ("dense_nockpt", "dense_full_ckpt", *CANONICAL_CDWB_MODES)
 
 
 # ======================================================================================
@@ -163,29 +171,56 @@ def build_matched_positions(
     rho: float,
     top_frac: float,
     device: torch.device,
+    *,
+    s_pattern: str = "suffix",
+    num_turns: int = 6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Construct `(pos_u, pos_s)` with `pos_s ⊆ pos_u`, `|pos_u| == round(rho * T)`, and
     `pos_s` invariant across all `rho >= top_frac`.
 
-    Decision tokens `S` are placed uniformly across the response half `[T // 2, T - 1]` so
-    that causal attention structure matches RLVR rollouts (prompt prefix + generated response),
-    and `U` augments `S` with uniformly spaced causal/context tokens across `[0, T - 1]`.
+    `s_pattern`:
+      - `"suffix"` (default): decision tokens `S` placed uniformly across `[T // 2, T - 1]`.
+      - `"multiturn"`: scattered multi-turn assistant spans (`num_turns` contiguous assistant blocks
+        interleaved with long tool/observation turns across `[0, T - 1]`), matching real agent SFT.
     """
     if seq_len <= 0:
         raise ValueError(f"seq_len must be positive, got {seq_len}")
+    if s_pattern not in ("suffix", "multiturn"):
+        raise ValueError(f"Unknown s_pattern={s_pattern!r}; expected 'suffix' or 'multiturn'")
     m_u = max(1, min(seq_len, int(round(float(rho) * seq_len))))
     m_s_target = max(1, min(seq_len, int(round(float(top_frac) * seq_len))))
     m_s = min(m_s_target, m_u)
 
-    resp_start = max(0, min(seq_len - m_s, seq_len // 2))
-    pos_s = torch.linspace(resp_start, seq_len - 1, steps=m_s, device="cpu").round().long().unique(sorted=True)
-    if pos_s.numel() < m_s:
-        in_s = torch.zeros(seq_len, dtype=torch.bool)
-        in_s[pos_s] = True
-        avail = torch.arange(resp_start, seq_len, dtype=torch.long)
-        avail = avail[~in_s[avail]]
-        extra_needed = m_s - int(pos_s.numel())
-        pos_s = torch.sort(torch.cat([pos_s, avail[-extra_needed:]])).values
+    if s_pattern == "multiturn":
+        turns = max(1, min(int(num_turns), m_s))
+        span_len = max(1, m_s // turns)
+        rem = m_s - span_len * turns
+        spans: list[torch.Tensor] = []
+        # Place `turns` assistant spans evenly spaced across the trajectory with long tool gaps.
+        stride = max(1, seq_len // (turns + 1))
+        for t_idx in range(turns):
+            this_len = span_len + (1 if t_idx < rem else 0)
+            start = min(seq_len - this_len, max(0, (t_idx + 1) * stride - this_len // 2))
+            spans.append(torch.arange(start, start + this_len, dtype=torch.long))
+        pos_s = torch.unique(torch.cat(spans), sorted=True)
+        if pos_s.numel() < m_s:
+            in_s = torch.zeros(seq_len, dtype=torch.bool)
+            in_s[pos_s] = True
+            avail = (~in_s).nonzero(as_tuple=False).squeeze(-1)
+            extra_needed = m_s - int(pos_s.numel())
+            pos_s = torch.sort(torch.cat([pos_s, avail[-extra_needed:]])).values
+        elif pos_s.numel() > m_s:
+            pos_s = pos_s[:m_s]
+    else:
+        resp_start = max(0, min(seq_len - m_s, seq_len // 2))
+        pos_s = torch.linspace(resp_start, seq_len - 1, steps=m_s, device="cpu").round().long().unique(sorted=True)
+        if pos_s.numel() < m_s:
+            in_s = torch.zeros(seq_len, dtype=torch.bool)
+            in_s[pos_s] = True
+            avail = torch.arange(resp_start, seq_len, dtype=torch.long)
+            avail = avail[~in_s[avail]]
+            extra_needed = m_s - int(pos_s.numel())
+            pos_s = torch.sort(torch.cat([pos_s, avail[-extra_needed:]])).values
 
     need_extra = m_u - int(pos_s.numel())
     if need_extra > 0:
@@ -390,6 +425,10 @@ def _safe_benchmark_hf_mode(
     warmup: int,
     iters: int,
     backend: str,
+    *,
+    ce_chunk_size: Optional[int] = None,
+    use_liger: bool = False,
+    fwd_chunk_size: Optional[int] = 8192,
 ) -> dict[str, Any]:
     """Wrap `benchmark_hf_mode` to gracefully record unsupported mode names without aborting."""
     try:
@@ -403,6 +442,9 @@ def _safe_benchmark_hf_mode(
             warmup=warmup,
             iters=iters,
             backend=backend,
+            ce_chunk_size=ce_chunk_size,
+            use_liger=use_liger,
+            fwd_chunk_size=fwd_chunk_size,
         )
     except ValueError as exc:
         if "Unknown mode_name" in str(exc):
@@ -436,24 +478,61 @@ def _build_model(args: argparse.Namespace, device: torch.device, dtype: torch.dt
         except TypeError:
             model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device)
         vocab = int(model.config.vocab_size)
-        return model, vocab, args.model
+        label = args.model
+    elif getattr(args, "tiny_arch", "qwen3") == "llama3":
+        from transformers import LlamaConfig, LlamaForCausalLM
 
-    from transformers import Qwen3Config, Qwen3ForCausalLM
+        cfg = LlamaConfig(
+            vocab_size=args.vocab_size,
+            hidden_size=args.hidden_size,
+            intermediate_size=args.intermediate_size,
+            num_hidden_layers=args.num_layers,
+            num_attention_heads=args.num_heads,
+            num_key_value_heads=args.num_kv_heads,
+            head_dim=args.hidden_size // args.num_heads,
+            max_position_embeddings=max(512, max_seq_len + 64),
+            attention_dropout=0.0,
+            tie_word_embeddings=False,
+        )
+        model = LlamaForCausalLM(cfg).to(device=device, dtype=dtype)
+        vocab = int(args.vocab_size)
+        label = f"Llama3-synthetic(L={args.num_layers},d={args.hidden_size})"
+    else:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
 
-    cfg = Qwen3Config(
-        vocab_size=args.vocab_size,
-        hidden_size=args.hidden_size,
-        intermediate_size=args.intermediate_size,
-        num_hidden_layers=args.num_layers,
-        num_attention_heads=args.num_heads,
-        num_key_value_heads=args.num_kv_heads,
-        head_dim=args.hidden_size // args.num_heads,
-        max_position_embeddings=max(512, max_seq_len + 64),
-        attention_dropout=0.0,
-        tie_word_embeddings=False,
-    )
-    model = Qwen3ForCausalLM(cfg).to(device=device, dtype=dtype)
-    return model, int(args.vocab_size), f"Qwen3-synthetic(L={args.num_layers},d={args.hidden_size})"
+        cfg = Qwen3Config(
+            vocab_size=args.vocab_size,
+            hidden_size=args.hidden_size,
+            intermediate_size=args.intermediate_size,
+            num_hidden_layers=args.num_layers,
+            num_attention_heads=args.num_heads,
+            num_key_value_heads=args.num_kv_heads,
+            head_dim=args.hidden_size // args.num_heads,
+            max_position_embeddings=max(512, max_seq_len + 64),
+            attention_dropout=0.0,
+            tie_word_embeddings=False,
+        )
+        model = Qwen3ForCausalLM(cfg).to(device=device, dtype=dtype)
+        vocab = int(args.vocab_size)
+        label = f"Qwen3-synthetic(L={args.num_layers},d={args.hidden_size})"
+
+    train_mode = getattr(args, "train_mode", "full_ft")
+    if train_mode == "lora":
+        attach_lora(
+            model,
+            rank=int(getattr(args, "lora_rank", 32)),
+            alpha=float(getattr(args, "lora_alpha", 64.0)),
+            targets=DEFAULT_LORA_TARGETS,
+            seed=int(args.seed),
+            adapter_dtype=torch.float32,
+            freeze_base=True,
+        )
+        label = f"{label}[lora-r{int(getattr(args, 'lora_rank', 32))}]"
+    else:
+        for p in model.parameters():
+            p.requires_grad_(True)
+        label = f"{label}[full-ft]"
+    return model, vocab, label
 
 
 def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
@@ -472,10 +551,22 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
         requested = [m.strip() for m in args.modes.split(",") if m.strip()]
         modes = list(dict.fromkeys(requested))
     else:
-        modes = detected_modes
+        modes = list(detected_modes)
+        if getattr(args, "include_compiled_baselines", False):
+            for cm_dense in ("dense_full_ckpt_compiled", "dense_partial_ckpt_50_compiled"):
+                if cm_dense not in modes:
+                    modes.insert(2, cm_dense)
 
     dense_modes = [m for m in modes if m in DENSE_MODES]
     cdwb_modes = [m for m in modes if m not in DENSE_MODES]
+    ce_chunk_raw = getattr(args, "ce_chunk_size", 1024)
+    ce_chunk = int(ce_chunk_raw) if (ce_chunk_raw is not None and int(ce_chunk_raw) > 0) else None
+    use_liger = bool(getattr(args, "use_liger", False))
+    fwd_chunk_raw = getattr(args, "fwd_chunk_size", 8192)
+    fwd_chunk = int(fwd_chunk_raw) if (fwd_chunk_raw is not None and int(fwd_chunk_raw) > 0) else None
+    s_pattern = str(getattr(args, "s_pattern", "suffix"))
+    num_turns = int(getattr(args, "num_turns", 6))
+    train_mode = str(getattr(args, "train_mode", "full_ft"))
 
     model, vocab_size, model_label = _build_model(args, device, dtype, max(seq_lens))
     env = bk._collect_environment(device, model=model)
@@ -490,6 +581,7 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
         "environment": env,
         "config": {
             "model": model_label,
+            "train_mode": train_mode,
             "tiny_debug": bool(args.tiny_debug),
             "device": str(device),
             "dtype": args.dtype,
@@ -497,6 +589,11 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
             "seq_lens": seq_lens,
             "rhos": rhos,
             "top_frac": float(args.top_frac),
+            "s_pattern": s_pattern,
+            "num_turns": num_turns,
+            "ce_chunk_size": ce_chunk,
+            "use_liger": use_liger,
+            "fwd_chunk_size": fwd_chunk,
             "window_size": int(args.window_size),
             "warmup": int(args.warmup),
             "iters": int(args.iters),
@@ -515,7 +612,8 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
 
     print(
         f"=== CDWB Scaling Sweep ({model_label}) ===\n"
-        f"device={device} gpu={env.get('gpu_name', 'cpu')} dtype={args.dtype} backend={args.backend}\n"
+        f"device={device} gpu={env.get('gpu_name', 'cpu')} dtype={args.dtype} backend={args.backend} "
+        f"train_mode={train_mode} s_pattern={s_pattern} ce_chunk={ce_chunk} liger={use_liger}\n"
         f"seq_lens={seq_lens} rhos={rhos} top_frac={args.top_frac} modes={modes}\n",
         flush=True,
     )
@@ -532,7 +630,9 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
 
         for rho in rhos:
             r_key = f"{rho:g}"
-            pos_u, pos_s = build_matched_positions(seq_len, rho, args.top_frac, device)
+            pos_u, pos_s = build_matched_positions(
+                seq_len, rho, args.top_frac, device, s_pattern=s_pattern, num_turns=num_turns
+            )
             m_u = int(pos_u.numel())
             m_s = int(pos_s.numel())
             achieved_rho = m_u / float(seq_len)
@@ -547,7 +647,18 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 base_res: dict[str, dict[str, Any]] = {}
                 for dm in dense_modes:
                     base_res[dm] = _safe_benchmark_hf_mode(
-                        model, input_ids, targets, pos_u, pos_s, dm, args.warmup, args.iters, args.backend
+                        model,
+                        input_ids,
+                        targets,
+                        pos_u,
+                        pos_s,
+                        dm,
+                        args.warmup,
+                        args.iters,
+                        args.backend,
+                        ce_chunk_size=ce_chunk,
+                        use_liger=use_liger,
+                        fwd_chunk_size=fwd_chunk,
                     )
                 baseline_cache[cache_key] = base_res
                 report["baselines"].setdefault(t_key, base_res)
@@ -557,7 +668,18 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
             mode_results: dict[str, dict[str, Any]] = dict(base_res)
             for cm in cdwb_modes:
                 mode_results[cm] = _safe_benchmark_hf_mode(
-                    model, input_ids, targets, pos_u, pos_s, cm, args.warmup, args.iters, args.backend
+                    model,
+                    input_ids,
+                    targets,
+                    pos_u,
+                    pos_s,
+                    cm,
+                    args.warmup,
+                    args.iters,
+                    args.backend,
+                    ce_chunk_size=ce_chunk,
+                    use_liger=use_liger,
+                    fwd_chunk_size=fwd_chunk,
                 )
 
             sel_timing: Optional[dict[str, Any]] = None
@@ -573,14 +695,45 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 )
 
             base_ref = mode_results.get("dense_full_ckpt")
+            partial_ref = mode_results.get("dense_partial_ckpt_50")
+            # Fastest non-OOM dense baseline in this cell (including compiled / partial ckpt).
+            best_dense_name: Optional[str] = None
+            best_dense_entry: Optional[dict[str, Any]] = None
+            best_dense_ms: Optional[float] = None
+            for dm in dense_modes:
+                ent = mode_results.get(dm)
+                ms = _step_ms(ent, use_median=True)
+                if ms is not None and (best_dense_ms is None or ms < best_dense_ms):
+                    best_dense_ms = ms
+                    best_dense_name = dm
+                    best_dense_entry = ent
+
             amortized: dict[str, Any] = {}
+            amortized_partial: dict[str, Any] = {}
+            amortized_best: dict[str, Any] = {}
             for cm in cdwb_modes:
+                # Online single-pass modes already include selection inside step_median_ms.
+                cm_sel = None if cm.startswith("cdwb_online_") else sel_timing
                 amortized[cm] = compute_amortized_analysis(
                     base_entry=base_ref,
                     cdwb_entry=mode_results.get(cm),
-                    selection_timing=sel_timing,
+                    selection_timing=cm_sel,
                     ppo_epochs_list=ppo_epochs_list,
                 )
+                if partial_ref is not None:
+                    amortized_partial[cm] = compute_amortized_analysis(
+                        base_entry=partial_ref,
+                        cdwb_entry=mode_results.get(cm),
+                        selection_timing=cm_sel,
+                        ppo_epochs_list=ppo_epochs_list,
+                    )
+                if best_dense_entry is not None:
+                    amortized_best[cm] = compute_amortized_analysis(
+                        base_entry=best_dense_entry,
+                        cdwb_entry=mode_results.get(cm),
+                        selection_timing=cm_sel,
+                        ppo_epochs_list=ppo_epochs_list,
+                    )
 
             cell = {
                 "seq_len": seq_len,
@@ -588,9 +741,12 @@ def run_scaling_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 "num_active": m_u,
                 "num_decision": m_s,
                 "achieved_rho": round(achieved_rho, 4),
+                "best_dense_baseline": best_dense_name,
                 "results": mode_results,
                 "selection_timing": sel_timing,
                 "amortized_vs_dense_full_ckpt": amortized,
+                "amortized_vs_dense_partial_ckpt_50": amortized_partial,
+                "amortized_vs_best_dense": amortized_best,
             }
             report["cells"].append(cell)
             report["grid"][t_key][r_key] = cell
@@ -955,14 +1111,24 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--plot-only", type=str, default=None, help="Regenerate scaling_sweep.png from an existing JSON.")
-    p.add_argument("--tiny-debug", action="store_true", help="Fast CPU smoke sweep on a tiny Qwen3 model.")
-    p.add_argument("--model", type=str, default=None, help="HF CausalLM ID (e.g. Qwen/Qwen3-8B). Default: synthetic Qwen3.")
+    p.add_argument("--tiny-debug", action="store_true", help="Fast CPU smoke sweep on a tiny Qwen3/Llama-3 model.")
+    p.add_argument("--tiny-arch", type=str, default="qwen3", choices=["qwen3", "llama3"], help="Synthetic model arch when --model is None.")
+    p.add_argument("--model", type=str, default=None, help="HF CausalLM ID (e.g. Qwen/Qwen3-8B, meta-llama/Meta-Llama-3-8B). Default: synthetic.")
+    p.add_argument("--train-mode", type=str, default="full_ft", choices=["full_ft", "lora"], help="Benchmark Full-FT or LoRA adapters.")
+    p.add_argument("--lora-rank", type=int, default=32)
+    p.add_argument("--lora-alpha", type=float, default=64.0)
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp32"])
     p.add_argument("--backend", type=str, default="auto", choices=["auto", "triton", "ref"])
-    p.add_argument("--seq-lens", type=str, default="4096,8192,16384,32768", help="Comma-separated sequence lengths T.")
+    p.add_argument("--seq-lens", type=str, default="16384,32768,65536", help="Comma-separated sequence lengths T.")
     p.add_argument("--rhos", type=str, default="0.10,0.20,0.30", help="Comma-separated target active ratios rho.")
     p.add_argument("--top-frac", type=float, default=0.05, help="Fixed decision-token fraction |S|/T.")
+    p.add_argument("--s-pattern", type=str, default="suffix", choices=["suffix", "multiturn"], help="Placement of supervised tokens S.")
+    p.add_argument("--num-turns", type=int, default=6, help="Number of scattered assistant turns when --s-pattern=multiturn.")
+    p.add_argument("--ce-chunk-size", type=int, default=1024, help="Selective CE chunk size (0 disables).")
+    p.add_argument("--use-liger", action="store_true", help="Use Liger fused linear CE when installed (else chunked CE).")
+    p.add_argument("--fwd-chunk-size", type=int, default=8192, help="U-ckpt forward MLP/norm chunk size (0 disables).")
+    p.add_argument("--include-compiled-baselines", action="store_true", help="Include torch.compile + fused CE dense baselines.")
     p.add_argument("--window-size", type=int, default=32, help="Local causal window radius W for selection timing.")
     p.add_argument("--ppo-epochs-list", type=str, default="1,2,4", help="PPO epochs K for amortized speedup curves.")
     p.add_argument("--modes", type=str, default=None, help="Comma-separated modes (default: auto-detect including U-ckpt).")
@@ -1006,7 +1172,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.device = "cpu"
         args.dtype = "fp32"
         args.backend = "ref"
-        if args.seq_lens == "4096,8192,16384,32768":
+        if args.seq_lens in ("4096,8192,16384,32768", "16384,32768,65536"):
             args.seq_lens = "64,128"
         args.window_size = min(args.window_size, 8)
         args.warmup = 1

@@ -638,6 +638,166 @@ def cdwb_packed_tokenwise_module(
     return CDWBPackedTokenwiseModule.apply(x, pos_u, validate_pos, module, orig_forward, *params)
 
 
+def has_liger_fused_ce() -> bool:
+    """Return True if `liger_kernel` fused linear cross-entropy is importable."""
+    try:
+        from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,
+        )
+
+        return LigerFusedLinearCrossEntropyLoss is not None
+    except Exception:
+        return False
+
+
+class _CDWBChunkedLinearCEFn(torch.autograd.Function):
+    """Memory-efficient chunked linear + float32 cross-entropy over selected tokens `S`.
+
+    Never materializes full `[N, V]` logits in forward or backward: peak transient memory is
+    `O(chunk_size * V)` instead of `O(|S| * V)` (saving ~4 GB at 64K / 10% supervised tokens on
+    152K-vocab models), while producing mathematically exact loss and `(d_h, d_weight, d_bias)`.
+    First-order autograd only.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx,
+        h_2d: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        targets_1d: torch.Tensor,
+        weights_1d: Optional[torch.Tensor],
+        ignore_index: int,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        n_tok, hidden_dim = h_2d.shape
+        device = h_2d.device
+        chunk = max(1, int(chunk_size))
+
+        valid = targets_1d != int(ignore_index)
+        valid_count = valid.sum()
+        if n_tok == 0 or int(valid_count.item()) == 0:
+            ctx.empty = True
+            ctx.save_for_backward(
+                torch.empty(0, device=device),
+                weight,
+                bias if bias is not None else torch.empty(0, device=device),
+                torch.empty(0, dtype=torch.long, device=device),
+                torch.empty(0, device=device),
+            )
+            ctx.has_bias = bias is not None
+            ctx.has_weights = weights_1d is not None
+            ctx.h_shape = h_2d.shape
+            ctx.h_dtype = h_2d.dtype
+            ctx.w_dtype = weight.dtype
+            ctx.b_dtype = bias.dtype if bias is not None else None
+            ctx.ignore_index = int(ignore_index)
+            ctx.chunk_size = chunk
+            ctx.denom = 1.0
+            return torch.zeros((), dtype=torch.float32, device=device)
+
+        denom = float(valid_count.item())
+        w_cast = weight.to(dtype=h_2d.dtype)
+        b_cast = bias.to(dtype=h_2d.dtype) if bias is not None else None
+        loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+
+        with torch.no_grad():
+            for a in range(0, n_tok, chunk):
+                b = min(a + chunk, n_tok)
+                logits_c = F.linear(h_2d[a:b], w_cast, b_cast).float()
+                per_tok = F.cross_entropy(
+                    logits_c, targets_1d[a:b], ignore_index=int(ignore_index), reduction="none"
+                )
+                if weights_1d is not None:
+                    w_c = weights_1d[a:b].to(dtype=torch.float32, device=device)
+                    v_c = valid[a:b].to(dtype=torch.float32)
+                    loss_acc = loss_acc + (per_tok * w_c * v_c).sum()
+                else:
+                    loss_acc = loss_acc + per_tok.sum()
+
+        loss = loss_acc / denom
+
+        ctx.empty = False
+        ctx.save_for_backward(
+            h_2d,
+            weight,
+            bias if bias is not None else torch.empty(0, device=device),
+            targets_1d,
+            weights_1d if weights_1d is not None else torch.empty(0, device=device),
+        )
+        ctx.has_bias = bias is not None
+        ctx.has_weights = weights_1d is not None
+        ctx.h_shape = h_2d.shape
+        ctx.h_dtype = h_2d.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.b_dtype = bias.dtype if bias is not None else None
+        ctx.ignore_index = int(ignore_index)
+        ctx.chunk_size = chunk
+        ctx.denom = denom
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor):  # type: ignore[override]
+        h_2d, weight, bias_saved, targets_1d, weights_saved = ctx.saved_tensors
+        bias = bias_saved if ctx.has_bias else None
+        weights_1d = weights_saved if ctx.has_weights else None
+
+        needs_h = ctx.needs_input_grad[0]
+        needs_w = ctx.needs_input_grad[1]
+        needs_b = ctx.has_bias and ctx.needs_input_grad[2]
+
+        if ctx.empty:
+            dh = torch.zeros(ctx.h_shape, dtype=ctx.h_dtype, device=grad_loss.device) if needs_h else None
+            dw = torch.zeros_like(weight) if needs_w else None
+            db = torch.zeros_like(bias) if (needs_b and bias is not None) else None
+            return dh, dw, db, None, None, None, None
+
+        n_tok = h_2d.shape[0]
+        device = h_2d.device
+        chunk = ctx.chunk_size
+        ignore_idx = ctx.ignore_index
+        g_scale = grad_loss.detach().to(dtype=torch.float32) / float(ctx.denom)
+
+        dh = torch.empty_like(h_2d) if needs_h else None
+        dw_acc = torch.zeros(weight.shape, dtype=torch.float32, device=device) if needs_w else None
+        db_acc = torch.zeros(bias.shape, dtype=torch.float32, device=device) if (needs_b and bias is not None) else None
+
+        w_cast = weight.detach().to(dtype=h_2d.dtype)
+        b_cast = bias.detach().to(dtype=h_2d.dtype) if bias is not None else None
+
+        with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
+            for a in range(0, n_tok, chunk):
+                b = min(a + chunk, n_tok)
+                h_c = h_2d[a:b]
+                t_c = targets_1d[a:b]
+                valid_c = t_c != ignore_idx
+
+                logits_c = F.linear(h_c, w_cast, b_cast).float()
+                probs_c = torch.softmax(logits_c, dim=-1)
+
+                # dL/dlogits = (probs - one_hot(target)) * tok_scale on valid positions, else 0.
+                valid_pos = torch.nonzero(valid_c, as_tuple=False).squeeze(-1)
+                if valid_pos.numel() > 0:
+                    probs_c[valid_pos, t_c[valid_pos]] -= 1.0
+                if weights_1d is not None:
+                    tok_w = weights_1d[a:b].to(dtype=torch.float32, device=device) * valid_c.to(dtype=torch.float32)
+                    dlogits_c = probs_c * (tok_w * g_scale).unsqueeze(-1)
+                else:
+                    dlogits_c = probs_c * (valid_c.to(dtype=torch.float32) * g_scale).unsqueeze(-1)
+
+                dlogits_cast = dlogits_c.to(dtype=h_2d.dtype)
+                if needs_h and dh is not None:
+                    dh[a:b] = torch.matmul(dlogits_cast, w_cast)
+                if needs_w and dw_acc is not None:
+                    dw_acc.add_(torch.matmul(dlogits_cast.transpose(0, 1), h_c).float())
+                if needs_b and db_acc is not None:
+                    db_acc.add_(dlogits_c.sum(dim=0))
+
+        dw = dw_acc.to(dtype=ctx.w_dtype) if dw_acc is not None else None
+        db = db_acc.to(dtype=ctx.b_dtype) if (db_acc is not None and ctx.b_dtype is not None) else None
+        return dh, dw, db, None, None, None, None
+
+
 def cdwb_selective_ce_loss(
     hidden_states: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -646,11 +806,16 @@ def cdwb_selective_ce_loss(
     lm_head_bias: Optional[torch.Tensor] = None,
     weights: Optional[torch.Tensor] = None,
     ignore_index: int = -100,
+    chunk_size: Optional[int] = None,
+    use_liger: bool = False,
 ) -> torch.Tensor:
     """Compute cross-entropy (or weighted policy loss) on decision tokens `S` without
     materializing `[B, T, V]` logits.
 
     Positions whose target equals `ignore_index` are excluded from both numerator and denominator.
+    When `chunk_size` is set or `use_liger=True`, avoids materializing `[|S|, V]` float32 logits
+    (dispatching to `LigerFusedLinearCrossEntropyLoss` if installed and applicable, otherwise
+    to `_CDWBChunkedLinearCEFn`).
     """
     pos_s = decision_pos.to(device=hidden_states.device, dtype=torch.long)
     if pos_s.numel() == 0:
@@ -663,7 +828,35 @@ def cdwb_selective_ce_loss(
     if int(valid_count.item()) == 0:
         return hidden_states.sum() * 0.0
 
-    logits_s = F.linear(h_s, lm_head_weight.to(dtype=h_s.dtype), lm_head_bias.to(dtype=h_s.dtype) if lm_head_bias is not None else None).float()
+    if use_liger and weights is None and hidden_states.is_cuda and has_liger_fused_ce():
+        from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,
+        )
+
+        liger_ce = LigerFusedLinearCrossEntropyLoss(ignore_index=int(ignore_index), reduction="mean")
+        h_2d = h_s.reshape(-1, h_s.shape[-1])
+        t_1d = t_s.reshape(-1)
+        w_in = lm_head_weight.to(dtype=h_2d.dtype)
+        b_in = lm_head_bias.to(dtype=h_2d.dtype) if lm_head_bias is not None else None
+        return liger_ce(w_in, h_2d, t_1d, bias=b_in).float()
+
+    eff_chunk = chunk_size
+    if eff_chunk is None and use_liger:
+        eff_chunk = 1024
+
+    if eff_chunk is not None and int(eff_chunk) > 0:
+        h_2d = h_s.reshape(-1, h_s.shape[-1])
+        t_1d = t_s.reshape(-1)
+        w_1d = weights.reshape(-1) if weights is not None else None
+        return _CDWBChunkedLinearCEFn.apply(
+            h_2d, lm_head_weight, lm_head_bias, t_1d, w_1d, int(ignore_index), int(eff_chunk)
+        )
+
+    logits_s = F.linear(
+        h_s,
+        lm_head_weight.to(dtype=h_s.dtype),
+        lm_head_bias.to(dtype=h_s.dtype) if lm_head_bias is not None else None,
+    ).float()
 
     per_tok_loss = F.cross_entropy(
         logits_s.reshape(-1, logits_s.shape[-1]),
@@ -676,6 +869,44 @@ def cdwb_selective_ce_loss(
         w = weights.to(dtype=per_tok_loss.dtype, device=per_tok_loss.device)
         return (per_tok_loss * w * valid.to(dtype=per_tok_loss.dtype)).sum() / valid_count.to(dtype=per_tok_loss.dtype)
     return per_tok_loss.sum() / valid_count.to(dtype=per_tok_loss.dtype)
+
+
+def configure_partial_checkpointing(model: nn.Module, ckpt_frac: float) -> int:
+    """Configure earliest-layer partial activation checkpointing (`use_reentrant=False`).
+
+    Checkpoints the earliest `k = round(ckpt_frac * L)` decoder layers (0..k-1) so upper
+    uncheckpointed layers (k..L-1) free their activations during backward before lower-layer
+    recomputation begins (minimum peak VRAM for a given recompute fraction).
+
+    Returns the exact number of checkpointed decoder layers.
+    """
+    from cdwb.hooks import get_decoder_layers
+
+    frac = float(ckpt_frac)
+    if not (0.0 <= frac <= 1.0):
+        raise ValueError(f"ckpt_frac must be in [0, 1], got {ckpt_frac}")
+
+    layers = get_decoder_layers(model)
+    num_layers = len(layers)
+    if frac <= 0.0:
+        if hasattr(model, "activation_checkpointing_disable"):
+            model.activation_checkpointing_disable()
+        elif hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+        for layer in layers:
+            if hasattr(layer, "gradient_checkpointing"):
+                layer.gradient_checkpointing = False
+        return 0
+
+    if hasattr(model, "activation_checkpointing_enable"):
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+    else:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    n_ckpt = num_layers if frac >= 1.0 else max(1, min(num_layers, int(round(frac * num_layers))))
+    for idx, layer in enumerate(layers):
+        layer.gradient_checkpointing = bool(idx < n_ckpt)
+    return sum(1 for layer in layers if bool(getattr(layer, "gradient_checkpointing", False)))
 
 
 class CDWBUCheckpointDecoderBlockFn(torch.autograd.Function):
@@ -1014,25 +1245,18 @@ class CDWBUCheckpointDecoderBlockFn(torch.autograd.Function):
                     backend=ctx.backend,
                 )
             else:
-                q_dkv = torch.zeros((bsz, block.num_heads, m_kv, block.head_dim), dtype=attn_dtype, device=device)
-                o_dkv = torch.zeros((bsz, block.num_heads, m_kv, block.head_dim), dtype=attn_dtype, device=device)
-                do_dkv = torch.zeros((bsz, block.num_heads, m_kv, block.head_dim), dtype=attn_dtype, device=device)
-                lse_dkv = torch.full((bsz, block.num_heads, m_kv), 1.0e4, dtype=torch.float32, device=device)
-                q_dkv.index_copy_(2, pos_q_in_kv, q_u_c)
-                o_dkv.index_copy_(2, pos_q_in_kv, o_active)
-                do_dkv.index_copy_(2, pos_q_in_kv, do_q_c)
-                lse_dkv.index_copy_(2, pos_q_in_kv, lse_active)
                 dk_kv, dv_kv = cdwb_flash_bwd_dkv(
-                    q_active=q_dkv,
+                    q_active=q_u_c,
                     k_active=k_u_c,
                     v_active=v_u_c,
-                    o_active=o_dkv,
-                    do_active=do_dkv,
-                    lse_active=lse_dkv,
+                    o_active=o_active,
+                    do_active=do_q_c,
+                    lse_active=lse_active,
                     sm_scale=ctx.sm_scale,
                     backend=ctx.backend,
+                    pos_q=pos_q,
+                    pos_kv=pos_kv,
                 )
-                del q_dkv, o_dkv, do_dkv, lse_dkv
 
         # Phase 4: backprop (dq_q, dk_kv, dv_kv) through q/k/v_proj + norm1
         with torch.enable_grad(), torch.autocast(

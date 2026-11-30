@@ -1,0 +1,81 @@
+{
+  "reference": "dense_full_ckpt",
+  "comparisons": {
+    "cdwb_nested_cached_u_ckpt_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": 0.004622344393283129,
+        "ci_low": 0.003299767400297293,
+        "ci_high": 0.0059449213862689644,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": 0.0038560302928090096,
+        "ci_low": 0.0027398630991278356,
+        "ci_high": 0.0049721974864901835,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": -0.0007870811969041824,
+        "ci_low": -0.0013198506670766392,
+        "ci_high": -0.0002543117267317256,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": -0.0625,
+        "ci_low": -0.18996959039980635,
+        "ci_high": 0.06496959039980635,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": -0.03125,
+        "ci_low": -0.15625,
+        "ci_high": 0.08032259915112874,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": 0.0,
+        "ci_low": -0.09375,
+        "ci_high": 0.09375,
+        "n_paired": 32
+      }
+    },
+    "prefix_stopgrad_u_ckpt_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": 0.009019714314490557,
+        "ci_low": 0.007477567030039205,
+        "ci_high": 0.010561861598941909,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": 0.00731656514108181,
+        "ci_low": 0.005417949857655913,
+        "ci_high": 0.009201591618615225,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": -0.002323077991604805,
+        "ci_low": -0.0031661215991609943,
+        "ci_high": -0.001480034384048616,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": -0.0625,
+        "ci_low": -0.2194548254717237,
+        "ci_high": 0.09445482547172371,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": -0.0625,
+        "ci_low": -0.19794399826952694,
+        "ci_high": 0.07294399826952694,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": -0.03125,
+        "ci_low": -0.09498479519990317,
+        "ci_high": 0.032484795199903174,
+        "n_paired": 32
+      }
+    }
+  }
+}

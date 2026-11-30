@@ -1,28 +1,130 @@
 # CDWB: Causal Decision-Window Backprop
 
-PyTorch and Triton implementation of selective token-graph backpropagation for long-context LLM post-training. CDWB keeps the forward pass dense, then restricts backward activation storage and gradient flow to ~20% of tokens per layer using attention-mass nested causal cones and sparse-KV Triton kernels.
+PyTorch and Triton drop-in library for selective token-graph backpropagation in long-context LLM post-training (Full-FT, LoRA, SFT, and RL/GRPO). CDWB keeps the forward pass 100% dense—leaving `state_dict()` and `save_pretrained()` bit-for-bit standard dense checkpoints for vLLM/SGLang export—while restricting backward activation storage and gradient flow to a per-layer top-down nested causal cone driven by attention mass from supervised tokens $S$.
 
-On a single H100 (80 GB), across 3 paired seeds (`42, 43, 44`), Qwen3-8B LoRA fine-tuning on 240 real SWE-bench gold patches runs its training loop 1.47x faster than dense training with full activation checkpointing (8.44 vs. 12.41 min; 1.52x with `expandable_segments:True`), and 1.27x faster with 2.83x less peak VRAM than optimal 50%-checkpointed dense (10.73 min, 59.94 GiB vs. 21.21 GiB), while recovering 80.3% of the dense context-path Patch NLL gain over prefix stop-gradient (0.6698 vs. 0.6688 dense, 0.6735 stop-grad).
+**Key verified H100 80GB (`NVIDIA H100 80GB HBM3`) results:**
+- **`16K–64K` Full-FT & LoRA scaling vs. `torch.compile` dense (`Qwen/Qwen3-8B`, BF16):** Single-pass online CDWB (`cdwb_online_nested_u_ckpt_stream`) delivers **2.09x–2.84x** step speedup for Full-FT and **1.83x–2.36x** for LoRA `r=32` at `32K–64K` against the fastest surviving dense baseline (`dense_full_ckpt_compiled` with chunked linear CE; both `dense_partial_ckpt_50` and `dense_partial_ckpt_50_compiled` OOM at `32K/64K`), while cutting peak activation VRAM above static weights by **3.5x–7.7x** (`181/181` H100 CUDA/Triton parity tests passed).
+- **Real `32K–64K` multi-turn `SWE-smith` agent-trajectory SFT:** At `64K` (`mean_T = 50,440`, `11.5%` assistant tokens, `Qwen3-8B` LoRA), CDWB runs **1.86x faster** at **23.07 GiB vs. 50.64 GiB** peak allocated VRAM (**~5.3x** less activation VRAM) and recovers **98.3% of Assistant NLL** and **98.6% of Edit-Turn NLL** context-path gain over `prefix_stopgrad`, matching or beating dense on downstream tool-call exact match (`0.281` vs. `0.250`), file-localization Recall@1 (`0.391`), and Python AST validity (`0.353`). On `32K` **Full-FT** (`Qwen3-4B`, `_FP32MasterAdamW`), CDWB delivers **2.13x end-to-end speedup** (`249.2s` vs. `531.0s`) and recovers ~47–50% of Assistant NLL, Edit-Turn NLL, and downstream `loc@1` using only `+5.6%` extra prefix budget above `|S| = 15.1%`.
+- **3-seed `<=12K` SWE-bench gold-patch SFT (`Qwen/Qwen3-8B` LoRA, seeds `42, 43, 44`):** Runs **1.47x faster** than `dense_full_ckpt` (8.44 vs. 12.41 min; 1.52x with `expandable_segments:True`) and **1.27x faster with 2.83x less peak VRAM** than optimal 50%-checkpointed dense (10.73 min, 59.94 GiB vs. 21.21 GiB), while recovering **80.3%** of the dense context-path Patch NLL gain over `prefix_stopgrad` (beating residual-norm TokenDrop proxy `12.4%` and random TokenTune proxy `15.1%` on 3/3 seeds).
 
-> Summary and per-arm JSON artifacts from the H100/H200/A100 runs are tracked under [`results/modal_verified/`](results/modal_verified/) (per-rollout payloads are omitted from the 80-rollout MATH summary to keep repository size compact). From a clean clone, run `python scripts/verify_readme_tables.py` (CPU-only, ~3s) to recompute the reported metrics and check provenance signatures and eval-ID ordering.
+> All tracked H100/H200/A100 JSON artifacts live under [`results/modal_verified/`](results/modal_verified/). From a clean clone, run `python scripts/verify_readme_tables.py` (CPU-only, ~3s) to recompute the v0.1 paired CIs and verify provenance signatures and eval-ID ordering.
+
+---
+
+## 3-Line Drop-In Quickstart
+
+Works with Qwen2, Qwen3, Llama-3, and Mistral for both **Full-FT** and **LoRA** (`cdwb.lora` or HuggingFace `peft`), adds zero modules/parameters/buffers to `state_dict()`, and automatically bypasses itself under `torch.no_grad()` / `model.generate()` and on short or high-supervision batches:
+
+```python
+from cdwb import CDWBConfig, enable_cdwb, disable_cdwb
+
+model = enable_cdwb(model, CDWBConfig(budget_ratio=0.15))
+loss = model(input_ids=input_ids, labels=labels).loss
+loss.backward()
+# When done, export a 100% standard dense checkpoint for vLLM / SGLang:
+disable_cdwb(model)
+model.save_pretrained("./exported-dense-model")
+```
+
+See [`docs/dropin_api.md`](docs/dropin_api.md) for full documentation, including:
+- **HuggingFace `Trainer` / TRL `SFTTrainer`:** `wrap_hf_trainer(trainer, config)` and `CDWBTrainerMixin` (exact `labels != -100` causal shift, `num_items_in_batch` scaling, automatic dense fallback, and `cdwb/active_ratio` + `cdwb/peak_vram_gb` logging).
+- **RL (GRPO / PPO / verl):** `CDWBRLHook`, `cdwb_grpo_policy_loss`, and `cdwb_policy_backward_context` (applies CDWB strictly to the trainable policy backward pass on multi-turn assistant action masks while leaving rollout generation and `compute_reference_logprobs` untouched).
 
 ---
 
 ## Method
 
-In long-context coding and reasoning trajectories (8K–32K tokens), supervised positions $S$ (e.g., patch tokens or high-entropy decision tokens) often make up ~5% of the sequence, yet standard loss-masked training caches activations and backpropagates through all $T$ tokens.
+In long-context coding and agent trajectories (8K–64K tokens), supervised positions $S$ (patch tokens, assistant turns, or high-entropy decision tokens) typically make up ~5–15% of the sequence, yet standard loss-masked training caches activations and backpropagates through all $T$ tokens.
 
 CDWB keeps the forward pass dense while detaching keys and values outside a per-layer top-down nested causal cone:
 $$S \subseteq U_{L-1} \subseteq U_{L-2} \subseteq \dots \subseteq U_0 \subseteq \{0, \dots, T-1\}, \qquad \frac{1}{L}\sum_{\ell=0}^{L-1}\frac{|U_\ell|}{T} \approx \rho$$
 In a Pre-LN Transformer with loss supported on $S$ and K/V detached outside $U_\ell$, top-down nesting ($U_{\ell+1} \subseteq U_\ell$) is sufficient to guarantee exact inactive-token gradient isolation ($\partial \mathcal{L} / \partial h_\ell[U_\ell^c] = 0$) at every layer $\ell \in [0, L-1]$. Per-layer budgets are allocated with a greedy upper-concave-hull prefix heuristic (`cdwb.selection.build_nested_causal_cone`) that stays tight around $S$ in upper layers and widens in lower layers where attention paths fan out.
 
-During backward, selective activation checkpointing (`u_checkpointing`) saves only `[B, |U_0|, d]` layer inputs and rematerializes active-token QKV/MLP slices, paired with fused Triton sparse-KV attention backward (`resident_fp8` or async `stream_cpu` host-offloaded KV).
+During training, CDWB pairs **single-pass online attention-mass harvesting** (or epoch-0 cached masks) with **selective active-token U-checkpointing** (`u_checkpointing`, forward tokenwise MLP chunking, and chunked/fused selective linear cross-entropy) plus **fused Triton sparse-KV attention backward** (`resident_fp8` or async `stream_cpu` host-offloaded KV, with rectangular `dkv` kernels and optional `recompute_o_active`).
 
 ---
 
 ## Results
 
-### 1. Real SWE-bench Gold-Patch SFT (`Qwen/Qwen3-8B`, H100 80GB)
+### 1. `16K / 32K / 64K` Full-FT & LoRA Scaling vs. `torch.compile` Dense (`Qwen/Qwen3-8B`, BF16, Pinned `H100 80GB`)
+
+All CUDA/Triton parity and integration tests passed on pinned `NVIDIA H100 80GB HBM3` (`181/181` passed across `test_perf_32k.py`, `test_kernels_and_packed_ops.py`, `test_hf_patch.py`, `test_dropin_api.py`, `test_traj_data.py`; `104.85s`, source: [`stage_a_parity_summary.json`](results/modal_verified/stage_a_32k_64k_h100/stage_a_parity_summary.json)).
+
+![H100 16K-64K Full-FT Scaling vs. torch.compile Dense](assets/scaling_32k_64k_fullft_h100.png)
+
+Median step latency (`ms`) and peak allocated GPU VRAM (`GiB`) over 4 timed iterations (batch=1, 6-turn scattered `S` at `8%`, chunked linear CE `chunk=1024`, `fwd_chunk_size=8192`; sources: [`fullft/scaling_sweep.json`](results/modal_verified/stage_a_32k_64k_h100/Qwen_Qwen3-8B_fullft_multiturn/scaling_sweep.json) and [`lora_r32/scaling_sweep.json`](results/modal_verified/stage_a_32k_64k_h100/Qwen_Qwen3-8B_lora_r32_multiturn/scaling_sweep.json)). Speedups are reported against `dense_full_ckpt_compiled` (the fastest surviving dense baseline at `32K` and `64K`):
+
+#### Full Fine-Tuning (`Qwen/Qwen3-8B`, BF16; ~30.5 GiB static weights + grads)
+
+| Mode | `T = 16,384` | `T = 32,768` | `T = 65,536` |
+|---|---|---|---|
+| `dense_nockpt` / `dense_partial_ckpt_50` | OOM (`78.32 / 78.33 GiB`) | OOM (`77.99 / 77.92 GiB`) | OOM (`78.04 / 77.86 GiB`) |
+| `dense_partial_ckpt_50_compiled` | 1,786.9 ms \| 63.63 GiB | OOM (`77.81 GiB`) | OOM (`78.07 GiB`) |
+| `dense_full_ckpt` | 2,536.7 ms \| 33.51 GiB | 6,317.2 ms \| 37.93 GiB | 17,416.0 ms \| 51.69 GiB |
+| `dense_full_ckpt_compiled` *(best 32K/64K dense)* | 1,977.7 ms (1.00x) \| 32.48 GiB | 5,184.8 ms (1.00x) \| 35.96 GiB | 15,230.2 ms (1.00x) \| 47.84 GiB |
+| `cdwb_online_nested_u_ckpt_stream` *(1-pass, `rho=0.20`)* | 1,079.0 ms (**1.83x**) \| 31.06 GiB | 2,484.3 ms (**2.09x**) \| 32.15 GiB | 6,477.5 ms (**2.35x**) \| 35.41 GiB |
+| `cdwb_online_nested_u_ckpt_stream` *(1-pass, `rho=0.10`)* | **913.7 ms** (**2.16x**) \| 31.05 GiB | **1,972.5 ms** (**2.63x**) \| 31.60 GiB | **5,368.6 ms** (**2.84x**) \| 33.96 GiB |
+| `cdwb_nested_u_ckpt_stream` *(cached mask, `rho=0.20 / 0.10`)* | 1,035.6 / 789.8 ms (1.91x / 2.50x) \| 31.05 / 31.05 GiB | 2,328.6 / 1,861.2 ms (2.23x / 2.79x) \| 32.01 / 31.58 GiB | 6,201.6 / 4,947.6 ms (2.46x / 3.08x) \| 34.85 / 32.65 GiB |
+
+#### LoRA (`Qwen/Qwen3-8B`, BF16 base + FP32 `r=32`; ~15.6 GiB static base + adapters)
+
+| Mode | `T = 16,384` | `T = 32,768` | `T = 65,536` |
+|---|---|---|---|
+| `dense_nockpt` | OOM (`78.21 GiB`) | OOM (`77.67 GiB`) | OOM (`77.87 GiB`) |
+| `dense_partial_ckpt_50_compiled` | 1,627.3 ms \| 58.48 GiB | OOM (`77.63 GiB`) | OOM (`78.16 GiB`) |
+| `dense_full_ckpt` | 2,610.7 ms \| 24.23 GiB | 6,456.3 ms \| 32.87 GiB | 17,719.1 ms \| 50.16 GiB |
+| `dense_full_ckpt_compiled` *(best 32K/64K dense)* | 1,836.3 ms (1.00x) \| 25.73 GiB | 4,909.6 ms (1.00x) \| 35.87 GiB | 14,625.5 ms (1.00x) \| 56.16 GiB |
+| `cdwb_online_nested_u_ckpt_stream` *(1-pass, `rho=0.20`)* | 1,196.4 ms (1.53x) \| 18.22 GiB | 2,689.1 ms (**1.83x**) \| 19.36 GiB | 7,020.3 ms (**2.08x**) \| 22.89 GiB |
+| `cdwb_online_nested_u_ckpt_stream` *(1-pass, `rho=0.10`)* | 1,196.9 ms (1.53x) \| 18.22 GiB | 2,594.4 ms (**1.89x**) \| 19.20 GiB | 6,443.8 ms (**2.27x**) \| 21.42 GiB |
+| `cdwb_online_nested_u_ckpt_stream_recomp_o` *(1-pass, `rho=0.10`)* | **1,009.8 ms** (**1.82x**) \| **18.14 GiB** | **2,339.5 ms** (**2.10x**) \| **19.06 GiB** | **6,184.7 ms** (**2.36x**) \| **20.90 GiB** |
+| `cdwb_nested_u_ckpt_stream` *(cached mask, `rho=0.20 / 0.10`)* | 1,113.8 / 939.4 ms (1.65x / 1.95x) \| 19.93 / 19.04 GiB | 2,595.4 / 2,261.5 ms (1.89x / 2.17x) \| 22.63 / 20.86 GiB | 6,579.8 / 5,409.4 ms (2.22x / 2.70x) \| 26.78 / 23.24 GiB |
+
+*Activation VRAM & host offload note:* At `T = 65,536`, single-pass `cdwb_online_nested_u_ckpt_stream` reduces peak activation VRAM above static weights from `~17.3 GiB` to `4.9 / 3.5 GiB` (**3.5x–5.0x**) on Full-FT and from `~40.6 GiB` to `7.3 / 5.8 GiB` (**5.6x–7.0x**; **7.7x** with `recomp_o` at `5.3 GiB`) on LoRA vs. `dense_full_ckpt_compiled`. Single-pass online streaming stages `22.50 GiB` (32K) / `45.00 GiB` (64K) in pinned host RAM (`13.50 / 27.00 GiB` with `recomp_o`), whereas cached-mask `cdwb_nested_u_ckpt_stream` uses only `3.60 / 7.20 GiB` host RAM (`rho=0.20`).
+
+---
+
+### 2. Real `32K–64K` Multi-Turn `SWE-smith` Agent Trajectory SFT & Downstream Eval (Pinned `H100 80GB`)
+
+Trained on resolved multi-turn trajectories from [`SWE-bench/SWE-smith-trajectories`](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories) (`split="xml"`, strictly repo- and instance-disjoint train/eval splits with scattered assistant-only causal-shifted loss masks; all artifacts archived under [`results/modal_verified/stage_b_agent_traj_h100/`](results/modal_verified/stage_b_agent_traj_h100/)). Downstream generation eval (`scripts/eval_agent_traj.py`) measures deterministic greedy tool-call exact match (`tool_exact`), file-localization Recall@1 (`loc@1`), and Python AST validity (`ast_valid`) on held-out trajectories.
+
+#### 2a. `64K` Stress Probe (`Qwen/Qwen3-8B` LoRA `r=32`, `16` train / `16` eval, 1 epoch, `mean_T = 50,440`, `asst_frac = 11.5%`, `kv_storage = stream_cpu`, seed `42`)
+
+| Arm | Asst NLL ↓ | Edit NLL ↓ | Asst Acc ↑ | `tool_exact` ↑ | `loc@1` ↑ | `ast_valid` ↑ | Loop Wall (s) | Peak Alloc (GiB) | Context-Path Recovery (Asst / Edit) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `pre_eval` (untrained) | 0.5643 | 0.4286 | 91.82% | — | — | — | — | — | — |
+| `dense_full_ckpt` | **0.2696** | **0.2219** | 92.21% | 0.250 | **0.391** | **0.353** | 201.2 (1.00x) | 50.64 | 100% / 100% |
+| `cdwb_nested_cached_u_ckpt` (`rho = 0.20`) | 0.2700 | 0.2221 | 92.19% | **0.281** | **0.391** | **0.353** | **108.2 (1.86x)** | **23.07** | **98.3% / 98.6%** |
+| `prefix_stopgrad_u_ckpt` (`U = S`, `11.5%`) | 0.2895 | 0.2364 | **92.26%** | 0.188 | 0.375 | 0.294 | 75.4 (2.67x) | 24.76 | 0% / 0% (ref) |
+
+Paired 95% CIs (`n = 16` eval trajectories, `n_loc = 32`, `n_edit = 17`): `prefix_stopgrad - dense` loses `+0.0198 [+0.0110, +0.0287]` Asst NLL and `+0.0145 [+0.0084, +0.0206]` Edit NLL, whereas `cdwb - dense` is `+0.0003 [+0.0000, +0.0007]` Asst NLL and `+0.0002 [-0.0000, +0.0005]` Edit NLL (**98.3% / 98.6%** context-path recovery) at **~5.3x less activation VRAM** (`~6.5 GiB` vs. `~34.0 GiB` above ~16.6 GiB static weights/adapters).
+
+#### 2b. `32K` Full Fine-Tuning (`Qwen/Qwen3-4B` BF16 + `_FP32MasterAdamW`, `64` train / `32` eval, 2 epochs, `mean_T = 28,101`, `asst_frac = 15.1%`, `kv_storage = resident_fp8`, seed `42`)
+
+| Arm | Asst NLL ↓ | Edit NLL ↓ | Asst Acc ↑ | `tool_exact` ↑ | `loc@1` ↑ | `ast_valid` ↑ | Loop Wall (s) | Peak Alloc (GiB) | Context-Path Recovery (Asst / Edit / `loc@1`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `pre_eval` (untrained) | 0.6302 | 0.5015 | 90.40% | — | — | — | — | — | — |
+| `dense_full_ckpt` | **0.2790** | **0.2610** | **92.19%** | **0.500** | **0.398** | **0.062** | 531.0 (1.00x) | 65.42 | 100% / 100% / 100% |
+| `cdwb_nested_cached_u_ckpt` (`rho = 0.207`, `+5.6%` prefix) | 0.2837 | 0.2648 | 92.11% | 0.438 | 0.367 | **0.062** | **249.2 (2.13x)** | 73.73* | **48.8% / 47.3% / 50.0%** |
+| `prefix_stopgrad_u_ckpt` (`U = S`, `15.1%`) | 0.2881 | 0.2683 | 91.96% | 0.438 | 0.336 | 0.000 | 202.8 (2.62x) | 62.15 | 0% / 0% / 0% (ref) |
+
+*Note: `32K` Full-FT ran with `kv_storage="resident_fp8"` (holding FP8 inactive KV on GPU across 36 layers, giving `73.73 GiB` peak alloc on 80 GB H100); switching to `stream_cpu` as in the `64K` run drops GPU peak below dense. With only `+5.6%` extra prefix budget beyond `|S| = 15.1%`, CDWB cuts end-to-end Full-FT wall time by **2.13x** while recovering ~47–50% of the context-path gap on Asst NLL, Edit NLL, and downstream `loc@1`.*
+
+#### 2c. `32K` LoRA 5-Arm (`Qwen/Qwen3-8B` LoRA `r=32`, `96` train / `32` eval, 2 epochs, `mean_T = 28,265`, `asst_frac = 15.5%`, `kv_storage = resident_fp8`, seed `42`)
+
+| Arm | Asst NLL ↓ | Edit NLL ↓ | Asst Acc ↑ | `tool_exact` ↑ | `loc@1` ↑ | `ast_valid` ↑ | Loop Wall (s) | Speedup vs. `dense_full_ckpt` / `dense_compiled_fused` | Peak Alloc (GiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `pre_eval` (untrained) | 0.5998 | 0.4641 | 90.97% | — | — | — | — | — | — |
+| `dense_full_ckpt` | 0.2387 | 0.2185 | 92.51% | 0.531 | 0.438 | 0.000 | 1,023.0 | 1.00x / 0.78x | 33.82 |
+| `dense_compiled_fused` *(per-layer `torch.compile`)* | **0.2376** | **0.2176** | **92.54%** | **0.625** | **0.469** | **0.125** | 799.9 | 1.28x / 1.00x | 36.82 |
+| `cdwb_nested_cached_u_ckpt` (`rho = 0.204`) | 0.2388 | 0.2185 | 92.51% | 0.531 | 0.406 | 0.000 | **454.1** | **2.25x / 1.76x** *(1.60x vs. TokenDrop)* | 38.98 |
+| `tokendrop_global_u_ckpt` (`rho = 0.204`) | 0.2385 | 0.2187 | 92.52% | 0.531 | 0.375 | 0.000 | 724.6 | 1.41x / 1.10x | 24.91 |
+| `prefix_stopgrad_u_ckpt` (`U = S`, `15.5%`) | 0.2388 | 0.2190 | 92.52% | 0.531 | 0.406 | 0.000 | 404.4 | 2.53x / 1.98x | 24.91 |
+
+*Honest regime note:* On `32K` LoRA where supervised assistant spans already cover `15.5%` of the sequence across ~29 interleaved turns, `prefix_stopgrad_u_ckpt` barely separates from `dense_full_ckpt` on NLL (`+0.00014 [-0.00082, +0.00110]`), so this cell primarily validates wall-clock speedup (**2.25x** vs. `dense_full_ckpt`, **1.76x** vs. `dense_compiled_fused`, **1.60x** vs. `tokendrop_global`) and parity with `dense_full_ckpt` (`0.2388` vs. `0.2387` Asst NLL, `0.2185` vs. `0.2185` Edit NLL). By contrast, `prefix_stopgrad` degrades significantly under **`32K` Full-FT** (`+0.00902`), **`64K` LoRA** (`+0.01984`, `11.5%` supervised), and **`<=12K` SWE-bench gold-patch SFT** (`+0.0047`, `4.91%` supervised), where CDWB's attention-mass nested cones deliver large, consistent context-path recovery.
+
+---
+
+### 3. Real SWE-bench Gold-Patch SFT (`Qwen/Qwen3-8B`, `<=12K`, H100 80GB)
 
 4-arm parallel H100 LoRA SFT (`r=32, alpha=64`, BF16 base, FP32 adapters, 2 epochs, `lr=1e-4`, `grad_accum=4`, single training seed `42`) trained with teacher-forced cross-entropy on 240 `princeton-nlp/SWE-bench_bm25_13K` gold patches (mean length 9,740 tokens, capped at 12,288; 4.91% supervised patch tokens) and evaluated on 100 repo-disjoint held-out `princeton-nlp/SWE-bench_Lite_bm25_13K` PRs across 12 repos (lengths 2,075–12,255; 28/100 under 8,192). All arms share verified identical SHA-256 initial adapter weights and `pre_eval.json` (source: [`results/modal_verified/swebench_rft_h100_qwen3_8b/`](results/modal_verified/swebench_rft_h100_qwen3_8b/)).
 
@@ -90,11 +192,11 @@ All 5 core arms were replicated across 3 training seeds (`42, 43, 44`; fixed `--
 
 ---
 
-### 2. Systems Scaling (`4K -> 32K`) & Scoring-Pass Harvest (`Qwen/Qwen3-8B`, BF16, H100 80GB)
+### 4. Scoring-Pass Harvest & v0.1 `4K -> 32K` Microbenchmark (`Qwen/Qwen3-8B`, BF16, H100 80GB)
 
 ![H100 4K to 32K Scaling Sweep](assets/scaling_sweep_h100_qwen3_8b.png)
 
-Synthetic-token microbenchmark step latency and peak VRAM (medians over 3 timed iters, batch=1, from [`scaling_sweep.json`](results/modal_verified/scaling_sweep.json)):
+v0.1 synthetic-token microbenchmark step latency and peak VRAM (medians over 3 timed iters, batch=1, from [`scaling_sweep.json`](results/modal_verified/scaling_sweep.json)):
 
 | Mode (`Qwen/Qwen3-8B`, BF16, H100) | `T = 16,384` (`rho = 0.20`) | `T = 32,768` (`rho = 0.20`) | `T = 32,768` (`rho = 0.10`) |
 |---|---|---|---|
@@ -105,7 +207,7 @@ Synthetic-token microbenchmark step latency and peak VRAM (medians over 3 timed 
 
 *(In the separate 5-iter standalone 16K run [`bench_h100_Qwen_Qwen3-8B_16384_rho0.2.json`](results/modal_verified/bench_h100_Qwen_Qwen3-8B_16384_rho0.2.json), mean step times are 2,572.1 ms dense full-ckpt vs. 1,143.3 ms resident and 1,130.1 ms stream.)*
 
-Fused 1-hop anchor harvesting during a scoring pass (`harvest_during_scoring_pass`, 1 backbone forward, 0 B Q/K cache, `0.00e+00` observed max diff on `old_log_probs` and `entropy` for pre-supplied `S`; medians from [`bench_h100_Qwen_Qwen3-8B_16384_rho0.2_nested_fusion.json`](results/modal_verified/bench_h100_Qwen_Qwen3-8B_16384_rho0.2_nested_fusion.json) and [`bench_h100_Qwen_Qwen3-8B_32768_rho0.2_nested_fusion.json`](results/modal_verified/bench_h100_Qwen_Qwen3-8B_32768_rho0.2_nested_fusion.json)):
+Fused 1-hop anchor harvesting during a GRPO scoring pass (`harvest_during_scoring_pass`, 1 backbone forward, 0 B Q/K cache, `0.00e+00` observed max diff on `old_log_probs` and `entropy` for pre-supplied `S`; medians from [`bench_h100_Qwen_Qwen3-8B_16384_rho0.2_nested_fusion.json`](results/modal_verified/bench_h100_Qwen_Qwen3-8B_16384_rho0.2_nested_fusion.json) and [`bench_h100_Qwen_Qwen3-8B_32768_rho0.2_nested_fusion.json`](results/modal_verified/bench_h100_Qwen_Qwen3-8B_32768_rho0.2_nested_fusion.json)):
 
 | Config & Mode (`rho = 0.20`) | Incremental Harvest | `Dense / (Sparse + incr)` | `(Dense + score) / (Sparse + fused score)` | Peak VRAM (GiB) | Saved GPU Activations (GiB) |
 |---|---:|---:|---:|---:|---:|
@@ -114,11 +216,9 @@ Fused 1-hop anchor harvesting during a scoring pass (`harvest_during_scoring_pas
 | 32K shared stream | +108.68 ms | 2.29x | 1.68x | 31.57 | 4.62 |
 | 32K nested stream (synthetic ramp proj.) | +108.68 ms | 2.19x | 1.65x | 32.48 | 4.52 |
 
-*(Nested rows combine measured 1-hop scoring harvest with a precomputed synthetic nested mask ramp; end-to-end wiring into the production nested allocator and timed learner loop is planned next. `stream_cpu` holds 3.60 GiB of offloaded host KV at 32K.)*
-
 ---
 
-### 3. Gradient Fidelity Diagnostics (`Qwen/Qwen3-4B`, A100 80GB, Exact Hook Reference)
+### 5. Gradient Fidelity Diagnostics (`Qwen/Qwen3-4B`, A100 80GB, Exact Hook Reference)
 
 ![Real SWE-bench Lite Gradient Fidelity](assets/swebench_real_vs_tokendrop.png)
 
@@ -134,28 +234,43 @@ Fused 1-hop anchor harvesting during a scoring pass (`harvest_during_scoring_pas
 
 ---
 
+## Related Work Positioning
+
+| Method | Selection Signal | Where Backward Is Sparsified | Layer Structure & Gradient Isolation | Forward / Export | Key Distinction |
+|---|---|---|---|---|---|
+| **TokenTune** ([arXiv:2501.18824](https://arxiv.org/abs/2501.18824)) | Data/attention-agnostic subset token selection | Token subset across transformer blocks | Uniform/subset selection; does not trace causal attention credit from $S$ | Dense forward; standard weights | Random-token proxy (`random_u`, $\rho=0.20$) recovers 15.1% of context-path gain on 3-seed SWE-bench SFT. |
+| **TokenDrop** (ICML) | Forward residual-update norm ($\|h_{\ell+1}-h_\ell\|$) with cumulative/lazy scheduling | Backward skipped on low-update tokens | Forward-update salience; not conditioned on supervised positions $S$ | Dense forward; standard weights | Residual-norm proxy (`tokendrop_global`, $\rho=0.20$) recovers 12.4% on 3-seed SWE-bench SFT; CDWB runs 1.60x faster at 32K LoRA. |
+| **TokenSeek** (ICLR) | Instance-aware attention + gradient token importance | Token ditching for activation memory reduction | Per-instance retention; no top-down nested causal cones or sparse-KV Flash backward | Drop-in fine-tuning plugin | Targets instance-aware memory reduction via token ditching rather than nested causal-cone isolation + sparse-KV Triton backward. |
+| **LazyFlash** ([arXiv:2610.31911](https://arxiv.org/abs/2610.31911)) | Attention-output gradient norm ($\|dO\|$) per query block + importance sampling | Tiled FlashAttention backward only | Query-block skipping inside attention backward; MLP/projection activations stay dense | Forward-dense; standard vLLM export | Speeds up attention backward alone (complementary to CDWB); does not prune MLP/norm/projection activation storage or build cross-layer cones. |
+| **CDWB** *(this library)* | Reverse-depth-weighted incoming attention mass from supervised tokens $S$ | **Both** sparse-KV Flash backward **and** packed-`U` MLP/QKV/norm U-checkpointing | Top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ with exact `0.0` gradient on $U_\ell^c$ | 100% dense forward; zero-artifact `state_dict` for vLLM / SGLang | **2.09x–2.84x** Full-FT & **1.83x–2.36x** LoRA speedup vs. `torch.compile` dense at 32K–64K; **98.3%** (64K) and **80.3%** (3-seed 12K) context-path recovery. |
+
+---
+
 ## What the Results Support vs. Limitations & Next Steps
 
-**Supported by current runs:**
-- Across 3 paired seeds (`42, 43, 44`) on pinned H100 80GB, `cdwb_nested_cached_u_ckpt` cuts 8B LoRA SWE-bench SFT training-loop time by 32.0% vs. `dense_full_ckpt` (12.41 -> 8.44 min, 1.47x; 1.52x on seeds 43–44 with `expandable_segments:True`) and runs 1.27x faster with 2.83x less peak VRAM than optimal 50%-checkpointed dense (`dense_partial_ckpt_50`: 10.73 min, 59.94 GiB vs. 21.21 GiB; `dense_partial_ckpt_33` OOMs at step 12, 72.53 GiB).
-- Detaching the unsupervised repository prefix (`prefix_stopgrad_u_ckpt`, `U = S`) loses `-0.0047 [-0.0064, -0.0030]` Patch NLL and `0.250 pp` Patch Acc vs. dense. `cdwb_nested_cached_u_ckpt` recovers 80.3% of that context-path gain (`-0.0038 [-0.0053, -0.0022]`, 76/100 wins) and beats both `tokendrop_global` (`-0.0032`, 68/100, `+0.113 pp` Patch Acc) and `random_u` (`-0.0031`, 69/100, `+0.134 pp` Patch Acc) on 3/3 seeds, whereas `tokendrop_global` (12.4%) and `random_u` (15.1%) do not significantly outperform prefix stop-gradient.
-- In synthetic 16K–32K microbenchmarks (`Qwen/Qwen3-8B`, BF16, H100), U-checkpointing + sparse-KV Triton backward achieves 2.28x–2.96x median step speedups and 2.46–6.36 GiB lower peak VRAM than full gradient checkpointing (where `dense_nockpt` OOMs near 78 GiB).
+**Supported by verified pinned-H100 runs:**
+- **32K–64K Full-FT & LoRA scaling vs. strong compiled dense:** At `32K` and `64K`, 50%-checkpointed dense (`dense_partial_ckpt_50` and `dense_partial_ckpt_50_compiled`) OOMs on 80 GB H100. Against `dense_full_ckpt_compiled` + chunked linear CE, single-pass online CDWB achieves **2.09x–2.84x** Full-FT and **1.83x–2.36x** LoRA speedups with **3.5x–7.7x** lower peak activation VRAM.
+- **Multi-turn long-context SFT & downstream generation:** At `64K` (`mean_T = 50,440`, `11.5%` assistant tokens), CDWB cuts wall time by **1.86x** and peak allocated VRAM from `50.64 -> 23.07 GiB` while recovering **98.3% / 98.6%** of dense Assistant / Edit-Turn NLL context-path gain and matching/beating dense on greedy `tool_exact`, `loc@1`, and `ast_valid`. On `32K` Full-FT (`Qwen3-4B`), CDWB runs **2.13x faster** and recovers ~47–50% of Asst NLL, Edit NLL, and `loc@1` with only `+5.6%` extra prefix budget above `|S|`.
+- **3-seed `<=12K` SWE-bench LoRA replication:** CDWB recovers **80.3%** of context-path Patch NLL gain over `prefix_stopgrad` (beating residual-norm and random proxies on 3/3 seeds) at **1.47x** vs. `dense_full_ckpt` and **1.27x** + **2.83x less peak VRAM** vs. `dense_partial_ckpt_50`.
 
-**Limitations & next steps:**
-- **Longer real trajectories & official TokenDrop runtime:** End-to-end SWE-bench runs above cap context at 12K tokens and use our local residual-norm proxy; next runs will target 24K–64K multi-turn SWE agent trajectories (where partial-checkpointed dense breaks 80 GB) and benchmark against the official TokenDrop implementation.
-- **Execution-based SWE-bench `% Resolved`:** Current held-out metrics are teacher-forced NLL and token accuracy; saved LoRA adapters (`--save-adapter`) still need patch generation and containerized `pytest` evaluation.
-- **End-to-end fused RLVR:** Wiring `harvest_during_scoring_pass` into `build_nested_causal_cone` and the timed learner update (removing the remaining ~115s standalone backbone pass) and pairing with a fast rollout engine (vLLM/SGLang) for multi-epoch GRPO (an experimental GRPO harness is included in `scripts/run_grpo_pilot.py`).
+**Honest limitations & next steps:**
+- **High-supervision LoRA regime (`32K` LoRA, `asst_frac = 15.5%`):** When LoRA is trained on densely interleaved multi-turn transcripts (`~29` turns, `15.5%` supervised), `prefix_stopgrad` barely separates from dense on NLL, though CDWB still provides `2.25x` vs. `dense_full_ckpt` and `1.76x` vs. `dense_compiled_fused`. Context-path quality gains are largest when `|S|/T` is small (`<=12%`) or under Full-FT.
+- **Multi-seed 64K & containerized SWE-bench `% Resolved`:** Stage B `32K/64K` runs are single-seed (`42`, `n = 16–32` eval trajectories) and evaluate greedy tool/localization/AST metrics rather than Docker-containerized SWE-bench `% Resolved`.
+- **End-to-end long-context RLVR (vLLM + GRPO):** `cdwb/integrations/rl_hook.py` and `harvest_during_scoring_pass` are tested locally and on H100 parity; large-scale multi-epoch GRPO runs paired with a vLLM rollout engine remain next.
 
 ---
 
 ## Package Layout
 
+- `cdwb/api.py` — Drop-in public API (`CDWBConfig`, `enable_cdwb`, `disable_cdwb`, `cdwb_context`, `inspect_model_for_cdwb`, exact causal shift & chunked selective CE).
+- `cdwb/integrations/` — Drop-in ecosystem integrations: `hf_trainer.py` (`CDWBTrainerMixin`, `wrap_hf_trainer`) and `rl_hook.py` (`CDWBRLHook`, `cdwb_grpo_policy_loss`, `cdwb_policy_backward_context`, `compute_reference_logprobs`).
+- `cdwb/hf_patch.py` — Reversible HuggingFace patcher (`CDWBPackedContext` with U-checkpointing, single-pass online harvest, forward MLP chunking, and per-layer nested cones), `harvest_anchor_mass_streaming`, and `harvest_during_scoring_pass`.
+- `cdwb/kernels/` — Tiled float32 PyTorch references and `@triton.jit` CUDA kernels (`harvest_anchors.py`, `sparse_flash_bwd.py`, `fused_ops.py`, `stream_prefetch.py`).
+- `cdwb/packed_ops.py` — Dense-forward, packed-`U`-backward autograd ops (`CDWBPackedLinear`, `CDWBPackedRMSNorm`, `CDWBPackedSwiGLU`, chunked/Liger `cdwb_selective_ce_loss`, `configure_partial_checkpointing`).
 - `cdwb/selection.py` — `select_decision_tokens`, `select_active_set`, and `build_nested_causal_cone`.
-- `cdwb/hooks.py` — PyTorch KV-detach reference hooks (`CDWBContext`) and inactive-gradient checks (`verify_inactive_grad_zero`) for Qwen2 / Qwen3 / Llama models.
-- `cdwb/kernels/` — Tiled float32 PyTorch references and `@triton.jit` CUDA kernels (`harvest_anchors.py`, `sparse_flash_bwd.py`, `stream_prefetch.py`).
-- `cdwb/packed_ops.py` — Dense-forward, packed-`U`-backward autograd ops (`CDWBPackedLinear`, `CDWBPackedRMSNorm`, `CDWBPackedSwiGLU`, `cdwb_selective_ce_loss`) and saved-activation tracking.
-- `cdwb/hf_patch.py` — Reversible HuggingFace patcher (`CDWBPackedContext` with U-checkpointing and per-layer nested cones), `select_active_set_fast`, and `harvest_during_scoring_pass`.
-- `cdwb/metrics.py` & `cdwb/gradstats.py` — Gradient fidelity, attention-leak diagnostics, and streaming gradient statistics.
+- `cdwb/traj_data.py` — Public multi-turn coding-agent trajectory loaders (`SWE-smith`, `nebius`, `OpenHands`, `R2E-Gym`), repo-disjoint splits, and scattered assistant-only causal-shifted masks.
+- `cdwb/hooks.py`, `cdwb/lora.py`, `cdwb/metrics.py`, `cdwb/gradstats.py` — Exact KV-detach reference hooks, float32 LoRA adapters, gradient fidelity diagnostics, and streaming statistics.
+- `docs/dropin_api.md` — Drop-in API guide for Full-FT, LoRA, HF Trainer/TRL, and GRPO/verl RL.
 
 ---
 
@@ -169,10 +284,10 @@ cd cdwb
 uv venv && source .venv/bin/activate
 uv pip install -e ".[dev,modal]"
 
-# Unit tests
+# Full unit test suite
 pytest
 
-# Recompute reported metrics and check provenance hashes/IDs (CPU-only, ~3s)
+# Recompute v0.1 reported metrics and check provenance hashes/IDs (CPU-only, ~3s)
 python scripts/verify_readme_tables.py
 ```
 
@@ -180,29 +295,33 @@ python scripts/verify_readme_tables.py
 
 ## Reproducing GPU Runs (`scripts/run_modal.py`)
 
-Authenticate Modal once via `modal setup`, then run:
+Authenticate Modal once via `modal setup`, then run on pinned `H100!`:
 
 ```bash
-# 1. 4-arm parallel H100 8B SWE-bench gold-patch SFT
-#    (--num-steps sets train PR count; --ppo-epochs sets SFT epochs)
+# 1. Stage A.1: H100 CUDA/Triton parity suite (181 tests)
+modal run scripts/run_modal.py --stage stage-a-parity
+
+# 2. Stage A.2: 16K / 32K / 64K Full-FT & LoRA scaling vs. torch.compile dense
+modal run scripts/run_modal.py --stage stage-a-scaling \
+  --model Qwen/Qwen3-8B --seq-lens 16384,32768,65536 --rhos 0.10,0.20 --full-ft --iters 4
+modal run scripts/run_modal.py --stage stage-a-scaling \
+  --model Qwen/Qwen3-8B --seq-lens 16384,32768,65536 --rhos 0.10,0.20 --lora-rank 32 --iters 4
+
+# 3. Stage B: 32K / 64K multi-turn SWE-smith agent trajectory SFT + downstream eval
+modal run scripts/run_modal.py --stage stage-b-traj-parallel \
+  --model Qwen/Qwen3-8B --length-bucket 32k --dataset swe-smith \
+  --max-train 96 --max-eval 32 --epochs 2 --seed 42 --run-eval
+modal run scripts/run_modal.py --stage stage-b-traj-parallel \
+  --model Qwen/Qwen3-4B --full-ft --length-bucket 32k --dataset swe-smith \
+  --max-train 64 --max-eval 32 --epochs 2 --seed 42 --run-eval \
+  --arms dense_full_ckpt,cdwb_nested_cached_u_ckpt,prefix_stopgrad_u_ckpt
+modal run scripts/run_modal.py --stage stage-b-traj-parallel \
+  --model Qwen/Qwen3-8B --length-bucket 64k --dataset swe-smith \
+  --max-train 16 --max-eval 16 --epochs 1 --seed 42 --run-eval \
+  --kv-storage stream_cpu --arms dense_full_ckpt,cdwb_nested_cached_u_ckpt,prefix_stopgrad_u_ckpt
+
+# 4. v0.1 <=12K SWE-bench gold-patch SFT (4-arm parallel)
 modal run --detach scripts/run_modal.py --stage swebench-sft-parallel \
   --gpu h100 --model Qwen/Qwen3-8B --seq-len 12288 --rho 0.20 \
   --num-steps 240 --ppo-epochs 2 --eval-size 100
-
-# 1b. Sparse follow-up control arms on 80GB H100 (reusing pre_eval.json on the Modal volume;
-#     note: dense_nockpt peaks at 97.18 GiB and requires >80GB VRAM such as H200)
-for arm in cdwb_nested_cached_u_ckpt cdwb_1hop_u_ckpt resnorm_nested_u_ckpt random_u_3ep_u_ckpt; do
-  modal run --detach scripts/run_modal.py --stage swebench-sft-arm \
-    --gpu h100 --model Qwen/Qwen3-8B --seq-len 12288 --rho 0.20 \
-    --num-steps 240 --ppo-epochs 2 --eval-size 100 --modes "$arm"
-done
-
-# 2. H100 4K -> 32K scaling sweep + scoring-pass harvest benchmark
-modal run --detach scripts/run_modal.py --stage sweep --gpu h100 --model Qwen/Qwen3-8B --iters 3
-modal run --detach scripts/run_modal.py --stage bench --gpu h100 --model Qwen/Qwen3-8B \
-  --seq-len 32768 --rho 0.20 --measure-scoring-fusion
-
-# 3. Real SWE-bench Lite gradient fidelity (A100 80GB)
-modal run --detach scripts/run_modal.py --stage swebench --gpu a100 \
-  --model Qwen/Qwen3-4B --context-len 8192 --rho 0.20
 ```

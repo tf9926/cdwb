@@ -20,6 +20,11 @@ try:
 except ImportError:
     TRITON_AVAILABLE = False
 
+from cdwb.kernels.fused_ops import (
+    fused_rmsnorm_fwd,
+    fused_rope_fwd,
+    fused_silu_mul_fwd,
+)
 from cdwb.kernels.harvest_anchors import (
     cdwb_harvest_anchors,
     compute_causal_lse,
@@ -30,10 +35,12 @@ from cdwb.kernels.sparse_flash_bwd import (
     KVStorageMode,
     cdwb_flash_bwd_dkv,
     cdwb_flash_bwd_dq,
+    cdwb_flash_fwd_active,
     cdwb_sparse_kv_attention,
     dequantize_kv_fp8,
     flash_bwd_dkv_ref,
     flash_bwd_dq_ref,
+    flash_fwd_active_ref,
     quantize_kv_fp8,
 )
 from cdwb.kernels.stream_prefetch import CDWBStreamPrefetcher
@@ -45,12 +52,17 @@ __all__ = [
     "TRITON_AVAILABLE",
     "cdwb_flash_bwd_dkv",
     "cdwb_flash_bwd_dq",
+    "cdwb_flash_fwd_active",
     "cdwb_harvest_anchors",
     "cdwb_sparse_kv_attention",
     "compute_causal_lse",
     "dequantize_kv_fp8",
     "flash_bwd_dkv_ref",
     "flash_bwd_dq_ref",
+    "flash_fwd_active_ref",
+    "fused_rmsnorm_fwd",
+    "fused_rope_fwd",
+    "fused_silu_mul_fwd",
     "harvest_anchors_ref",
     "quantize_kv_fp8",
 ]

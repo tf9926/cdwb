@@ -41,6 +41,11 @@ from cdwb.hooks import (
     get_decoder_layers,
     validate_nested_pos_u,
 )
+from cdwb.kernels.fused_ops import (
+    fused_rmsnorm_fwd,
+    fused_rope_fwd,
+    fused_silu_mul_fwd,
+)
 from cdwb.kernels.harvest_anchors import cdwb_harvest_anchors, compute_causal_lse
 from cdwb.kernels.sparse_flash_bwd import (
     KVStorageMode,
@@ -48,6 +53,7 @@ from cdwb.kernels.sparse_flash_bwd import (
     _dense_causal_sdpa_forward_with_lse,
     cdwb_flash_bwd_dkv,
     cdwb_flash_bwd_dq,
+    cdwb_flash_fwd_active,
     cdwb_sparse_kv_attention,
     dequantize_kv_fp8,
     quantize_kv_fp8,
@@ -377,7 +383,8 @@ def _cdwb_hf_attention_forward(
 
 def _is_standard_rmsnorm(mod: nn.Module) -> bool:
     return (
-        hasattr(mod, "weight")
+        "gemma" not in type(mod).__name__.lower()
+        and hasattr(mod, "weight")
         and isinstance(mod.weight, nn.Parameter)
         and (hasattr(mod, "variance_epsilon") or hasattr(mod, "eps"))
     )
@@ -489,6 +496,90 @@ def _validate_u_ckpt_layer(layer: nn.Module, layer_idx: int) -> None:
         )
 
 
+def _unwrap_causal_lm(model: nn.Module) -> nn.Module:
+    """Unwrap PEFT (`PeftModel`) wrappers to reach the underlying HuggingFace CausalLM/backbone."""
+    cur = model
+    for _ in range(4):
+        if hasattr(cur, "base_model") and hasattr(cur.base_model, "model") and cur.base_model.model is not cur:
+            # PeftModel -> LoraModel -> PreTrainedModel
+            cur = cur.base_model.model
+            continue
+        break
+    return cur
+
+
+def _get_decoder_layers_compat(model: nn.Module) -> nn.ModuleList:
+    """Locate decoder layers on Qwen2/Qwen3/Llama/Mistral models, including PEFT-wrapped models."""
+    try:
+        return get_decoder_layers(model)
+    except ValueError:
+        unwrapped = _unwrap_causal_lm(model)
+        if unwrapped is not model:
+            return get_decoder_layers(unwrapped)
+        raise
+
+
+def _get_backbone_and_head(model: nn.Module) -> tuple[nn.Module, Optional[nn.Module]]:
+    """Return `(backbone, lm_head)` robustly for CausalLMs, bare backbones, and PEFT models."""
+    unwrapped = _unwrap_causal_lm(model)
+    backbone = getattr(unwrapped, "model", None)
+    if not isinstance(backbone, nn.Module):
+        backbone = getattr(unwrapped, "transformer", None)
+    if not isinstance(backbone, nn.Module):
+        backbone = unwrapped
+    head = (
+        unwrapped.get_output_embeddings()
+        if hasattr(unwrapped, "get_output_embeddings")
+        else getattr(unwrapped, "lm_head", None)
+    )
+    return backbone, head if isinstance(head, nn.Module) else None
+
+
+def _run_fwd_rmsnorm(norm_mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run forward-only RMSNorm using fused Triton kernel when standard RMSNorm, else module."""
+    if _is_standard_rmsnorm(norm_mod):
+        return fused_rmsnorm_fwd(x, norm_mod.weight, _get_rmsnorm_eps(norm_mod))
+    return norm_mod(x)
+
+
+def _run_fwd_swiglu_mlp(mlp: nn.Module, h: torch.Tensor) -> torch.Tensor:
+    """Run forward-only SwiGLU MLP with fused Triton `silu(gate) * up` when standard SwiGLU."""
+    if _is_standard_swiglu_mlp(mlp):
+        gate = mlp.gate_proj(h)
+        up = mlp.up_proj(h)
+        act = fused_silu_mul_fwd(gate, up)
+        del gate, up
+        return mlp.down_proj(act)
+    return mlp(h)
+
+
+def _run_fwd_post_ln_mlp_residual(
+    x_mid: torch.Tensor,
+    post_ln: nn.Module,
+    mlp: nn.Module,
+    fwd_chunk_size: Optional[int],
+) -> torch.Tensor:
+    """Compute `x_mid + mlp(post_ln(x_mid))` under `no_grad`, chunking along sequence dim when
+    `seq_len > fwd_chunk_size` to cap peak transient MLP VRAM at 32K-64K.
+    """
+    seq_len = int(x_mid.shape[1])
+    if fwd_chunk_size is not None and int(fwd_chunk_size) > 0 and seq_len > int(fwd_chunk_size):
+        chunk = int(fwd_chunk_size)
+        out = torch.empty_like(x_mid)
+        for c0 in range(0, seq_len, chunk):
+            c1 = min(c0 + chunk, seq_len)
+            xm_c = x_mid[:, c0:c1, :]
+            h2_c = _run_fwd_rmsnorm(post_ln, xm_c)
+            mlp_c = _run_fwd_swiglu_mlp(mlp, h2_c)
+            out[:, c0:c1, :] = xm_c + mlp_c
+            del h2_c, mlp_c
+        return out
+    h2 = _run_fwd_rmsnorm(post_ln, x_mid)
+    mlp_out = _run_fwd_swiglu_mlp(mlp, h2)
+    del h2
+    return x_mid + mlp_out
+
+
 def _get_cached_rope_u(
     state: dict[str, Any],
     cos: torch.Tensor,
@@ -528,24 +619,139 @@ def _get_cached_rope_u(
     return pair
 
 
+def _get_cached_rope_full(
+    state: dict[str, Any],
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cache ONE shared `[B|1, T, D]` `(cos, sin)` copy across all layers in online-harvest mode."""
+    cos_src = cos
+    sin_src = sin
+    if cos.ndim == 2:
+        cos = cos.unsqueeze(0)
+        sin = sin.unsqueeze(0)
+    rope_cache: dict[str, Any] = state["rope_u_cache"]
+    key = (
+        "full",
+        id(cos_src),
+        int(getattr(cos_src, "_version", -1)),
+        id(sin_src),
+        int(getattr(sin_src, "_version", -1)),
+        seq_len,
+        str(cos.device),
+    )
+    entry = rope_cache.get("last_full")
+    if (
+        entry is not None
+        and entry[0] == key
+        and entry[1]() is cos_src
+        and entry[2]() is sin_src
+    ):
+        return entry[3]
+    pair = (cos.contiguous(), sin.contiguous())
+    rope_cache["last_full"] = (key, weakref.ref(cos_src), weakref.ref(sin_src), pair)
+    return pair
+
+
+def _finalize_online_cone(
+    state: dict[str, Any],
+    seq_len: int,
+    device: torch.device,
+) -> None:
+    """Finalize active sets `U_0 >= ... >= U_{L-1} >= S` from harvested per-layer attention mass
+    at the end of layer `L - 1` during single-pass online-harvest forward.
+    """
+    from cdwb.selection import _reverse_depth_weights, build_nested_causal_cone, select_active_set
+
+    pl_mass: torch.Tensor = state["online_per_layer_mass"]
+    num_layers = int(pl_mass.shape[0])
+    pos_s_cpu: torch.Tensor = state["pos_s_cpu"]
+    pos_s_dev: torch.Tensor = state["online_s_dev"]
+    target_ratio = float(state["online_select_ratio"])
+    depth_power = float(state["online_depth_power"])
+    nested = bool(state["online_nested"])
+    window_size = int(state["online_window_size"])
+
+    state["pos_cache"].clear()
+    state["cone_cache"].clear()
+    state["final_pos_cache"].clear()
+
+    lw = _reverse_depth_weights(num_layers, depth_power, device)
+    owner_ctx = state.get("owner_ctx")
+
+    if nested:
+        pl_prob = pl_mass / pl_mass.sum(dim=1, keepdim=True).clamp(min=1e-12)
+        cone_masks = build_nested_causal_cone(
+            pl_prob, pos_s_dev, target_ratio=target_ratio, layer_weights=lw
+        )
+        per_layer_cpu = [
+            torch.nonzero(cone_masks[l_idx], as_tuple=False).squeeze(-1).to(device="cpu", dtype=torch.long)
+            for l_idx in range(num_layers)
+        ]
+        state["pos_per_layer_cpu"] = per_layer_cpu
+        state["pos_cpu"] = per_layer_cpu[0]
+        state["pos_q_per_layer_cpu"] = [
+            per_layer_cpu[l_idx + 1] if (l_idx + 1 < num_layers) else pos_s_cpu
+            for l_idx in range(num_layers)
+        ]
+        state["pos_final_cpu"] = pos_s_cpu
+        if owner_ctx is not None:
+            owner_ctx.last_cone_masks = cone_masks
+            owner_ctx.last_active_mask = cone_masks[0]
+            owner_ctx.last_active_ratio = float(cone_masks.float().mean().item())
+            owner_ctx.last_per_layer_mass = pl_mass
+    else:
+        pl_weighted = pl_mass * lw.view(num_layers, 1)
+        total_w = pl_weighted.sum(dim=0)
+
+        def _mass_fn(_q: torch.Tensor, _qw: Optional[torch.Tensor], _pl_qw: Optional[torch.Tensor]):
+            return total_w, pl_weighted
+
+        sel = select_active_set(
+            seq_len=seq_len,
+            decision_indices=pos_s_dev,
+            attn_weights=None,
+            window_size=window_size,
+            target_ratio=target_ratio,
+            num_hops=1,
+            depth_power=depth_power,
+            mode="cdwb",
+            mass_query_fn=_mass_fn,
+        )
+        u_cpu = sel.active_indices.detach().to(device="cpu", dtype=torch.long)
+        state["pos_per_layer_cpu"] = None
+        state["pos_cpu"] = u_cpu
+        state["pos_q_per_layer_cpu"] = [
+            pos_s_cpu if l_idx == num_layers - 1 else u_cpu for l_idx in range(num_layers)
+        ]
+        state["pos_final_cpu"] = pos_s_cpu
+        if owner_ctx is not None:
+            owner_ctx.last_cone_masks = None
+            owner_ctx.last_active_mask = sel.active_mask
+            owner_ctx.last_active_ratio = float(sel.active_ratio)
+            owner_ctx.last_per_layer_mass = pl_mass
+
+    u0_cpu: torch.Tensor = state["pos_cpu"]
+    state["pos_len"] = int(u0_cpu.numel())
+    state["pos_min"] = int(u0_cpu[0].item()) if u0_cpu.numel() > 0 else 0
+    state["pos_max"] = int(u0_cpu[-1].item()) if u0_cpu.numel() > 0 else -1
+    state["online_finalized"] = True
+
+
 class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
     """Layer-level U-checkpointing autograd function for HuggingFace pre-LN decoder layers
-    (Qwen3 / Qwen2 / Llama, with or without QK-Norm, QKV biases, or `cdwb.lora.LoRALinear`).
+    (Qwen3 / Qwen2 / Llama / Mistral, Full-FT, `cdwb.lora.LoRALinear`, or PEFT LoRA).
 
-    Supports both shared `U` (`pos_q == pos_kv`) and asymmetric top-down nested causal cones
-    (`S ⊆ U_{L-1} ⊆ ... ⊆ U_0`), where `o_active`, `lse_active`, `o_proj`, `post_attention_layernorm`,
-    `mlp`, `q_proj`, `q_norm`, and `cdwb_flash_bwd_dq` run strictly on `pos_q = U_{l+1}` (or `S` at
-    the top layer) while `K/V`, `k_norm`, and `input_layernorm` cover `pos_kv = U_l`.
-
-    Forward runs densely over all `T` tokens under `torch.no_grad()` and saves ONLY:
-      - `x_active`: `[B, |U_l|, hidden_size]`
-      - `o_active`: `[B, H_q, |U_q|, head_dim]`
-      - `lse_active`: `[B, H_q, |U_q|]`
-      - shared `(cos_u0, sin_u0)` across all layers (1 allocation for the whole model)
-      - inactive KV outside `U_l` according to `kv_storage` (`exact`, `resident_fp8`, or `stream_cpu`).
-
-    Backward recomputes norms, QKV/O projections, QK-Norm, RoPE, and MLP strictly on active
-    tokens WITHOUT recomputing the dense `O(T^2)` attention forward.
+    Supports:
+      - Shared `U` (`pos_q == pos_kv`) and top-down nested causal cones (`S ⊆ U_{L-1} ⊆ ... ⊆ U_0`)
+        with rectangular `cdwb_flash_bwd_dkv` (zero zero-padding).
+      - Forward MLP chunking (`fwd_chunk_size`) + fused Triton RMSNorm/RoPE/SwiGLU under `no_grad`.
+      - Optional `recompute_o_active=True` (drops `o_active` & `lse_active` storage, halving
+        U-checkpoint GPU activation VRAM by recomputing active queries via `cdwb_flash_fwd_active`).
+      - Optional single-pass online anchor harvesting (`online_mode=True`): harvests 1-hop incoming
+        attention mass from `S` during the single training forward (0 B QK cache, zero second
+        backbone pass) and finalizes `U_l` at layer `L - 1` before `loss.backward()` begins.
     First-order autograd only.
     """
 
@@ -553,61 +759,65 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
     def forward(  # type: ignore[override]
         ctx,
         hidden_states: torch.Tensor,
-        pos_kv: torch.Tensor,
-        pos_inact: torch.Tensor,
-        pos_q: torch.Tensor,
+        pos_kv: Optional[torch.Tensor],
+        pos_inact: Optional[torch.Tensor],
+        pos_q: Optional[torch.Tensor],
         pos_q_in_kv: Optional[torch.Tensor],
         pos_kv_in_u0: Optional[torch.Tensor],
-        pos_u0: torch.Tensor,
+        pos_u0: Optional[torch.Tensor],
         cos: Optional[torch.Tensor],
         sin: Optional[torch.Tensor],
         state: dict[str, Any],
         layer: nn.Module,
-        meta: tuple[int, int, int, float],
+        meta: tuple[int, int, int, float, int, int],
         *params: torch.Tensor,
     ) -> torch.Tensor:
         bsz, seq_len, hidden_size = hidden_states.shape
-        head_dim, num_q_heads, num_kv_heads, sm_scale = meta
+        head_dim, num_q_heads, num_kv_heads, sm_scale, layer_idx, num_layers = meta
         attn = layer.self_attn
         q_norm = getattr(attn, "q_norm", None)
         k_norm = getattr(attn, "k_norm", None)
 
         dev_type = hidden_states.device.type
+        device = hidden_states.device
         amp_enabled = torch.is_autocast_enabled(dev_type)
         amp_dtype = torch.get_autocast_dtype(dev_type) if amp_enabled else hidden_states.dtype
         kv_storage: KVStorageMode = state["kv_storage"]
         backend: str = state["backend"]
         prefetcher: Optional[CDWBStreamPrefetcher] = state.get("prefetcher")
+        fwd_chunk_size: Optional[int] = state.get("fwd_chunk_size", 8192)
+        recompute_o_active: bool = bool(state.get("recompute_o_active", False))
+        online_mode: bool = bool(state.get("online_mode", False))
         needs_bwd = any(ctx.needs_input_grad)
 
         with torch.no_grad(), torch.autocast(
             device_type=dev_type, enabled=amp_enabled, dtype=amp_dtype
         ):
-            h1 = layer.input_layernorm(hidden_states)
+            h1 = _run_fwd_rmsnorm(layer.input_layernorm, hidden_states)
             q = attn.q_proj(h1).view(bsz, seq_len, num_q_heads, head_dim)
             if isinstance(q_norm, nn.Module):
-                q = q_norm(q)
+                q = _run_fwd_rmsnorm(q_norm, q)
             q = q.transpose(1, 2)
 
             k = attn.k_proj(h1).view(bsz, seq_len, num_kv_heads, head_dim)
             if isinstance(k_norm, nn.Module):
-                k = k_norm(k)
+                k = _run_fwd_rmsnorm(k_norm, k)
             k = k.transpose(1, 2)
 
             v = attn.v_proj(h1).view(bsz, seq_len, num_kv_heads, head_dim).transpose(1, 2)
+            del h1
 
             if cos is not None and sin is not None:
-                cos_in = cos.unsqueeze(0) if cos.ndim == 2 else cos
-                sin_in = sin.unsqueeze(0) if sin.ndim == 2 else sin
-                q = _apply_rotary_emb(q, cos_in, sin_in)
-                k = _apply_rotary_emb(k, cos_in, sin_in)
+                q, k = fused_rope_fwd(q, k, cos, sin)
 
             attn_compute_dtype = amp_dtype if amp_enabled else q.dtype
             q_in = q.to(dtype=attn_compute_dtype)
             k_in = k.to(dtype=attn_compute_dtype)
             v_in = v.to(dtype=attn_compute_dtype)
+            del q, k, v
 
-            if not needs_bwd:
+            need_lse_fwd = (needs_bwd and not recompute_o_active) or online_mode
+            if not need_lse_fwd:
                 o = _dense_causal_sdpa_forward(q_in, k_in, v_in, sm_scale=sm_scale)
                 lse_all = None
             else:
@@ -615,86 +825,184 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
                     q_in, k_in, v_in, sm_scale=sm_scale, backend=backend
                 )
 
-            attn_out = attn.o_proj(o.transpose(1, 2).contiguous().reshape(bsz, seq_len, num_q_heads * head_dim))
+            # Single-pass online anchor harvesting directly on post-RoPE (Q, K, LSE).
+            if online_mode:
+                pl_mass: Optional[torch.Tensor] = state.get("online_per_layer_mass")
+                if pl_mass is None or pl_mass.shape != (num_layers, seq_len) or pl_mass.device != device:
+                    pl_mass = torch.zeros((num_layers, seq_len), dtype=torch.float32, device=device)
+                    state["online_per_layer_mass"] = pl_mass
+                s_dev: torch.Tensor = state["online_s_dev"]
+                if s_dev.device != device:
+                    s_dev = s_dev.to(device=device, dtype=torch.long)
+                    state["online_s_dev"] = s_dev
+                if s_dev.numel() > 0:
+                    q_s = q_in.index_select(2, s_dev).contiguous()
+                    lse_s = lse_all.index_select(2, s_dev).contiguous() if lse_all is not None else None
+                    mass_l = cdwb_harvest_anchors(
+                        q_sub=q_s,
+                        k_all=k_in,
+                        query_pos=s_dev,
+                        lse=lse_s,
+                        sm_scale=sm_scale,
+                        layer_weight=1.0,
+                        query_weights=None,
+                        backend=backend,
+                        validate_pos=False,
+                        max_q_pos=state.get("online_s_max_pos"),
+                    )
+                    pl_mass[layer_idx] = mass_l.mean(dim=0)
+                    del q_s, lse_s, mass_l
+
+            # Extract/offload attention-stage checkpoints IMMEDIATELY before o_proj & MLP so
+            # full-length Q/K/V/LSE temporaries are freed before MLP allocations begin.
+            x_saved = torch.empty(0, dtype=hidden_states.dtype, device=device)
+            o_saved = torch.empty(0, dtype=attn_compute_dtype, device=device)
+            lse_saved = torch.empty(0, dtype=torch.float32, device=device)
+            cos_saved = torch.empty(0, device=device)
+            sin_saved = torch.empty(0, device=device)
+            k_inact = torch.empty(0, dtype=attn_compute_dtype, device=device)
+            v_inact = torch.empty(0, dtype=attn_compute_dtype, device=device)
+            k_inact_scale: Optional[torch.Tensor] = None
+            v_inact_scale: Optional[torch.Tensor] = None
+            offload_lease = None
+            offload_kind = "none"
+
+            if needs_bwd:
+                if kv_storage not in ("exact", "resident_fp8", "stream_cpu"):
+                    raise ValueError(
+                        f"Unknown kv_storage={kv_storage!r}; expected 'exact', 'resident_fp8', or 'stream_cpu'"
+                    )
+
+                if online_mode:
+                    if cos is not None and sin is not None:
+                        cos_saved, sin_saved = _get_cached_rope_full(state, cos, sin, seq_len)
+
+                    if not recompute_o_active:
+                        if lse_all is None:
+                            all_pos = torch.arange(seq_len, device=device, dtype=torch.long)
+                            lse_saved = compute_causal_lse(
+                                q_in, k_in, all_pos, sm_scale=sm_scale, backend=backend, validate_pos=False
+                            )
+                        else:
+                            lse_saved = lse_all.contiguous()
+
+                    if kv_storage == "stream_cpu" and prefetcher is not None:
+                        if recompute_o_active:
+                            offload_lease = prefetcher.offload_tensors_lease(
+                                (hidden_states.contiguous(), k_in.contiguous(), v_in.contiguous())
+                            )
+                            offload_kind = "online_xkv"
+                        else:
+                            offload_lease = prefetcher.offload_tensors_lease(
+                                (hidden_states.contiguous(), o.contiguous(), k_in.contiguous(), v_in.contiguous())
+                            )
+                            offload_kind = "online_xokv"
+                    elif kv_storage == "stream_cpu":
+                        x_saved = hidden_states.detach().to("cpu")
+                        if not recompute_o_active:
+                            o_saved = o.detach().to("cpu")
+                        k_inact = k_in.detach().to("cpu")
+                        v_inact = v_in.detach().to("cpu")
+                        offload_kind = "online_sync_cpu"
+                    elif kv_storage == "resident_fp8":
+                        x_saved = hidden_states.contiguous()
+                        if not recompute_o_active:
+                            o_saved = o.contiguous()
+                        k_inact, k_inact_scale = quantize_kv_fp8(k_in.contiguous())
+                        v_inact, v_inact_scale = quantize_kv_fp8(v_in.contiguous())
+                    else:  # exact
+                        x_saved = hidden_states.contiguous()
+                        if not recompute_o_active:
+                            o_saved = o.contiguous()
+                        k_inact = k_in.contiguous()
+                        v_inact = v_in.contiguous()
+                else:
+                    assert pos_kv is not None and pos_inact is not None and pos_q is not None and pos_u0 is not None
+                    x_saved = hidden_states.index_select(1, pos_kv).contiguous()
+                    if not recompute_o_active:
+                        o_saved = o.index_select(2, pos_q).contiguous()
+                        if lse_all is not None:
+                            lse_saved = lse_all.index_select(2, pos_q).contiguous()
+                        else:
+                            q_active = q_in.index_select(2, pos_q).contiguous()
+                            lse_saved = compute_causal_lse(
+                                q_active, k_in, pos_q, sm_scale=sm_scale, backend=backend, validate_pos=False
+                            )
+                            del q_active
+
+                    if cos is not None and sin is not None:
+                        cos_saved, sin_saved = _get_cached_rope_u(state, cos, sin, pos_u0, seq_len)
+
+                    if pos_kv.numel() > 0 and pos_q.numel() > 0:
+                        k_inact = k_in.index_select(2, pos_inact).contiguous()
+                        v_inact = v_in.index_select(2, pos_inact).contiguous()
+                        if kv_storage == "resident_fp8":
+                            k_inact, k_inact_scale = quantize_kv_fp8(k_inact)
+                            v_inact, v_inact_scale = quantize_kv_fp8(v_inact)
+                        elif kv_storage == "stream_cpu" and prefetcher is not None and pos_inact.numel() > 0:
+                            offload_lease = prefetcher.offload_lease(k_inact, v_inact)
+                            offload_kind = "kv_inact"
+                            k_inact = torch.empty(0, device="cpu")
+                            v_inact = torch.empty(0, device="cpu")
+                        elif kv_storage == "stream_cpu":
+                            if hidden_states.is_cuda and pos_inact.numel() > 0:
+                                k_buf = torch.empty(k_inact.shape, dtype=k_inact.dtype, device="cpu", pin_memory=True)
+                                v_buf = torch.empty(v_inact.shape, dtype=v_inact.dtype, device="cpu", pin_memory=True)
+                                k_buf.copy_(k_inact, non_blocking=False)
+                                v_buf.copy_(v_inact, non_blocking=False)
+                                k_inact, v_inact = k_buf, v_buf
+                            else:
+                                k_inact = k_inact.to("cpu")
+                                v_inact = v_inact.to("cpu")
+
+            del q_in, k_in, v_in, lse_all
+
+            o_flat = o.transpose(1, 2).contiguous().reshape(bsz, seq_len, num_q_heads * head_dim)
+            del o
+            attn_out = attn.o_proj(o_flat)
+            del o_flat
             x_mid = hidden_states + attn_out
-            h2 = layer.post_attention_layernorm(x_mid)
-            mlp_out = layer.mlp(h2)
-            out = x_mid + mlp_out
+            del attn_out
+            out = _run_fwd_post_ln_mlp_residual(
+                x_mid, layer.post_attention_layernorm, layer.mlp, fwd_chunk_size
+            )
+            del x_mid
+
+            if online_mode and layer_idx == num_layers - 1:
+                _finalize_online_cone(state, seq_len, device)
 
             if not needs_bwd:
                 return out
 
-            x_active = hidden_states.index_select(1, pos_kv).contiguous()
-            o_active = o.index_select(2, pos_q).contiguous()
-            if lse_all is not None:
-                lse_active = lse_all.index_select(2, pos_q).contiguous()
-            else:
-                q_active = q_in.index_select(2, pos_q).contiguous()
-                lse_active = compute_causal_lse(
-                    q_active, k_in, pos_q, sm_scale=sm_scale, backend=backend, validate_pos=False
-                )
-
-            if cos is not None and sin is not None:
-                cos_u0, sin_u0 = _get_cached_rope_u(state, cos, sin, pos_u0, seq_len)
-            else:
-                cos_u0 = torch.empty(0, device=hidden_states.device)
-                sin_u0 = torch.empty(0, device=hidden_states.device)
-
-            k_inact_scale: Optional[torch.Tensor] = None
-            v_inact_scale: Optional[torch.Tensor] = None
-            offload_lease = None
-
-            if kv_storage not in ("exact", "resident_fp8", "stream_cpu"):
-                raise ValueError(
-                    f"Unknown kv_storage={kv_storage!r}; expected 'exact', 'resident_fp8', or 'stream_cpu'"
-                )
-            if pos_kv.numel() == 0 or pos_q.numel() == 0:
-                k_inact = torch.empty(0, dtype=attn_compute_dtype, device=hidden_states.device)
-                v_inact = torch.empty(0, dtype=attn_compute_dtype, device=hidden_states.device)
-            else:
-                k_inact = k_in.index_select(2, pos_inact).contiguous()
-                v_inact = v_in.index_select(2, pos_inact).contiguous()
-
-                if kv_storage == "resident_fp8":
-                    k_inact, k_inact_scale = quantize_kv_fp8(k_inact)
-                    v_inact, v_inact_scale = quantize_kv_fp8(v_inact)
-                elif kv_storage == "stream_cpu" and prefetcher is not None and pos_inact.numel() > 0:
-                    offload_lease = prefetcher.offload_lease(k_inact, v_inact)
-                    k_inact = torch.empty(0, device="cpu")
-                    v_inact = torch.empty(0, device="cpu")
-                elif kv_storage == "stream_cpu":
-                    if hidden_states.is_cuda and pos_inact.numel() > 0:
-                        k_buf = torch.empty(k_inact.shape, dtype=k_inact.dtype, device="cpu", pin_memory=True)
-                        v_buf = torch.empty(v_inact.shape, dtype=v_inact.dtype, device="cpu", pin_memory=True)
-                        k_buf.copy_(k_inact, non_blocking=False)
-                        v_buf.copy_(v_inact, non_blocking=False)
-                        k_inact, v_inact = k_buf, v_buf
-                    else:
-                        k_inact = k_inact.to("cpu")
-                        v_inact = v_inact.to("cpu")
-
+        empty_long = torch.empty(0, dtype=torch.long, device=device)
         ctx.save_for_backward(
-            x_active,
-            o_active,
-            lse_active,
-            cos_u0,
-            sin_u0,
-            pos_kv,
-            pos_q,
-            pos_q_in_kv if pos_q_in_kv is not None else torch.empty(0, dtype=torch.long, device=hidden_states.device),
-            pos_kv_in_u0 if pos_kv_in_u0 is not None else torch.empty(0, dtype=torch.long, device=hidden_states.device),
-            pos_inact,
+            x_saved,
+            o_saved,
+            lse_saved,
+            cos_saved,
+            sin_saved,
+            pos_kv if pos_kv is not None else empty_long,
+            pos_q if pos_q is not None else empty_long,
+            pos_q_in_kv if pos_q_in_kv is not None else empty_long,
+            pos_kv_in_u0 if pos_kv_in_u0 is not None else empty_long,
+            pos_inact if pos_inact is not None else empty_long,
             k_inact,
             v_inact,
-            k_inact_scale if k_inact_scale is not None else torch.empty(0, device=hidden_states.device),
-            v_inact_scale if v_inact_scale is not None else torch.empty(0, device=hidden_states.device),
+            k_inact_scale if k_inact_scale is not None else torch.empty(0, device=device),
+            v_inact_scale if v_inact_scale is not None else torch.empty(0, device=device),
         )
         ctx.has_asymmetric_q = pos_q_in_kv is not None
         ctx.has_sub_u0 = pos_kv_in_u0 is not None
+        ctx.online_mode = online_mode
+        ctx.recompute_o_active = recompute_o_active
+        ctx.offload_kind = offload_kind
+        ctx.state = state
+        ctx.layer_idx = layer_idx
         ctx.layer = layer
         ctx.params = params
-        ctx.meta = meta
+        ctx.meta = (head_dim, num_q_heads, num_kv_heads, sm_scale)
         ctx.has_rope = cos is not None and sin is not None
+        ctx.bsz = bsz
         ctx.seq_len = seq_len
         ctx.hidden_size = hidden_size
         ctx.kv_storage = kv_storage
@@ -704,23 +1012,23 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
         ctx.amp_dtype = amp_dtype
         ctx.attn_compute_dtype = attn_compute_dtype
         ctx.x_dtype = hidden_states.dtype
-        ctx.orig_device = hidden_states.device
+        ctx.orig_device = device
         ctx.offload_lease = offload_lease
         return out
 
     @staticmethod
     def backward(ctx, d_out: torch.Tensor):  # type: ignore[override]
         (
-            x_active,
-            o_active,
-            lse_active,
-            cos_u0,
-            sin_u0,
-            pos_kv,
-            pos_q,
+            x_saved,
+            o_saved,
+            lse_saved,
+            cos_saved,
+            sin_saved,
+            pos_kv_saved,
+            pos_q_saved,
             pos_q_in_kv_saved,
             pos_kv_in_u0_saved,
-            pos_inact,
+            pos_inact_saved,
             k_inact,
             v_inact,
             k_inact_scale,
@@ -735,14 +1043,82 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
         params: tuple[torch.Tensor, ...] = ctx.params
         param_needs = ctx.needs_input_grad[12:]
         needs_x = ctx.needs_input_grad[0]
-        bsz = x_active.shape[0]
-        m_kv = int(pos_kv.numel())
-        m_q = int(pos_q.numel())
+        bsz: int = ctx.bsz
         seq_len: int = ctx.seq_len
         hidden_size: int = ctx.hidden_size
         device: torch.device = ctx.orig_device
-        pos_q_in_kv: Optional[torch.Tensor] = pos_q_in_kv_saved if ctx.has_asymmetric_q else None
-        pos_kv_in_u0: Optional[torch.Tensor] = pos_kv_in_u0_saved if ctx.has_sub_u0 else None
+        attn_dtype: torch.dtype = ctx.attn_compute_dtype
+
+        k_all_pre: Optional[torch.Tensor] = None
+        v_all_pre: Optional[torch.Tensor] = None
+        o_active: Optional[torch.Tensor] = None
+        lse_active: Optional[torch.Tensor] = None
+
+        if ctx.online_mode:
+            if not ctx.state.get("online_finalized", False):
+                _finalize_online_cone(ctx.state, seq_len, device)
+            pos_kv, pos_inact, pos_q, pos_q_in_kv, pos_kv_in_u0, _ = _get_layer_cone_bundle(
+                ctx.state, ctx.layer_idx, seq_len, device
+            )
+            m_kv = int(pos_kv.numel())
+            m_q = int(pos_q.numel())
+            if m_kv == 0 or m_q == 0:
+                if ctx.offload_lease is not None:
+                    ctx.offload_lease.fetch_tensors(auto_prefetch_prev=True)
+                dx = (
+                    torch.zeros((bsz, seq_len, hidden_size), dtype=ctx.x_dtype, device=device)
+                    if needs_x
+                    else None
+                )
+                p_grads = [torch.zeros_like(p) if need else None for p, need in zip(params, param_needs)]
+                return (dx, None, None, None, None, None, None, None, None, None, None, None, *p_grads)
+
+            if ctx.offload_lease is not None:
+                fetched = ctx.offload_lease.fetch_tensors(auto_prefetch_prev=True)
+                if ctx.offload_kind == "online_xkv":
+                    x_full, k_all_pre, v_all_pre = fetched[0], fetched[1], fetched[2]
+                else:
+                    x_full, o_full, k_all_pre, v_all_pre = fetched[0], fetched[1], fetched[2], fetched[3]
+                    o_active = o_full.index_select(2, pos_q).to(dtype=attn_dtype).contiguous()
+                    del o_full
+                x_active = x_full.index_select(1, pos_kv).to(dtype=ctx.x_dtype).contiguous()
+                del x_full
+                k_all_pre = k_all_pre.to(dtype=attn_dtype)
+                v_all_pre = v_all_pre.to(dtype=attn_dtype)
+            elif ctx.offload_kind == "online_sync_cpu":
+                x_active = x_saved.index_select(1, pos_kv.to("cpu")).to(device=device, dtype=ctx.x_dtype).contiguous()
+                if not ctx.recompute_o_active:
+                    o_active = o_saved.index_select(2, pos_q.to("cpu")).to(device=device, dtype=attn_dtype).contiguous()
+                k_all_pre = k_inact.to(device=device, dtype=attn_dtype)
+                v_all_pre = v_inact.to(device=device, dtype=attn_dtype)
+            elif ctx.kv_storage == "resident_fp8":
+                x_active = x_saved.index_select(1, pos_kv).contiguous()
+                if not ctx.recompute_o_active:
+                    o_active = o_saved.index_select(2, pos_q).contiguous()
+                k_all_pre = dequantize_kv_fp8(k_inact, k_inact_scale, dtype=attn_dtype)
+                v_all_pre = dequantize_kv_fp8(v_inact, v_inact_scale, dtype=attn_dtype)
+            else:
+                x_active = x_saved.index_select(1, pos_kv).contiguous()
+                if not ctx.recompute_o_active:
+                    o_active = o_saved.index_select(2, pos_q).contiguous()
+                k_all_pre = k_inact
+                v_all_pre = v_inact
+
+            if not ctx.recompute_o_active:
+                lse_active = lse_saved.index_select(2, pos_q).contiguous()
+        else:
+            pos_kv = pos_kv_saved
+            pos_q = pos_q_saved
+            pos_inact = pos_inact_saved
+            pos_q_in_kv = pos_q_in_kv_saved if ctx.has_asymmetric_q else None
+            pos_kv_in_u0 = pos_kv_in_u0_saved if ctx.has_sub_u0 else None
+            x_active = x_saved
+            if not ctx.recompute_o_active:
+                o_active = o_saved
+                lse_active = lse_saved
+
+        m_kv = int(pos_kv.numel())
+        m_q = int(pos_q.numel())
 
         if m_kv == 0 or m_q == 0:
             dx = (
@@ -775,77 +1151,75 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
 
         d_out_q = d_out.index_select(1, pos_q).contiguous()
 
-        # Phase 1: recompute o_proj + residual + post_attention_layernorm + mlp strictly on |U_q| tokens
-        with torch.enable_grad(), torch.autocast(
-            device_type=ctx.dev_type, enabled=ctx.amp_enabled, dtype=ctx.amp_dtype
-        ):
-            x_q_src = x_active if pos_q_in_kv is None else x_active.index_select(1, pos_q_in_kv)
-            x_u_p1 = x_q_src.detach().requires_grad_(needs_x)
-            o_u_leaf = o_active.detach().requires_grad_(True)
-            o_proj_in = o_u_leaf.transpose(1, 2).contiguous().reshape(bsz, m_q, num_q_heads * head_dim)
-            x_mid_u = x_u_p1 + attn.o_proj(o_proj_in)
-            h2_u = layer.post_attention_layernorm(x_mid_u)
-            y_u = x_mid_u + layer.mlp(h2_u)
+        def _run_phase1(o_act: torch.Tensor) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+            with torch.enable_grad(), torch.autocast(
+                device_type=ctx.dev_type, enabled=ctx.amp_enabled, dtype=ctx.amp_dtype
+            ):
+                x_q_src = x_active if pos_q_in_kv is None else x_active.index_select(1, pos_q_in_kv)
+                x_u_p1 = x_q_src.detach().requires_grad_(needs_x)
+                o_u_leaf = o_act.detach().requires_grad_(True)
+                o_proj_in = o_u_leaf.transpose(1, 2).contiguous().reshape(bsz, m_q, num_q_heads * head_dim)
+                x_mid_u = x_u_p1 + attn.o_proj(o_proj_in)
+                h2_u = layer.post_attention_layernorm(x_mid_u)
+                y_u = x_mid_u + layer.mlp(h2_u)
 
-            p1_targets: list[torch.Tensor] = ([x_u_p1] if needs_x else []) + [o_u_leaf] + [p for _, p in p1_req]
-            p1_raw = torch.autograd.grad(y_u, p1_targets, grad_outputs=d_out_q, allow_unused=True)
+                p1_targets: list[torch.Tensor] = ([x_u_p1] if needs_x else []) + [o_u_leaf] + [p for _, p in p1_req]
+                p1_raw = torch.autograd.grad(y_u, p1_targets, grad_outputs=d_out_q, allow_unused=True)
 
-        p1_cur = 0
-        dx_q_resid = None
-        if needs_x:
-            dx_q_resid = p1_raw[p1_cur]
-            p1_cur += 1
-        do_q = p1_raw[p1_cur]
-        p1_cur += 1
-        for (idx, _), g in zip(p1_req, p1_raw[p1_cur:]):
-            p_grads[idx] = g
-        del y_u, h2_u, x_mid_u, o_proj_in, x_u_p1, o_u_leaf, p1_raw
+            cur = 0
+            dx_r = None
+            if needs_x:
+                dx_r = p1_raw[cur]
+                cur += 1
+            do_r = p1_raw[cur]
+            cur += 1
+            for (idx, _), g in zip(p1_req, p1_raw[cur:]):
+                p_grads[idx] = g
+            return dx_r, do_r
 
-        # Phase 2: recompute input_layernorm + k/v_proj + k_norm on |U_l| and q_proj + q_norm strictly on |U_q|
-        with torch.enable_grad(), torch.autocast(
-            device_type=ctx.dev_type, enabled=ctx.amp_enabled, dtype=ctx.amp_dtype
-        ):
-            x_u_p2 = x_active.detach().requires_grad_(needs_x)
-            h1_kv = layer.input_layernorm(x_u_p2)
-            h1_q = h1_kv if pos_q_in_kv is None else h1_kv.index_select(1, pos_q_in_kv)
+        def _run_phase2():
+            with torch.enable_grad(), torch.autocast(
+                device_type=ctx.dev_type, enabled=ctx.amp_enabled, dtype=ctx.amp_dtype
+            ):
+                x_u_p2 = x_active.detach().requires_grad_(needs_x)
+                h1_kv = layer.input_layernorm(x_u_p2)
+                h1_q = h1_kv if pos_q_in_kv is None else h1_kv.index_select(1, pos_q_in_kv)
 
-            q_u = attn.q_proj(h1_q).view(bsz, m_q, num_q_heads, head_dim)
-            if isinstance(q_norm, nn.Module):
-                q_u = q_norm(q_u)
-            q_u = q_u.transpose(1, 2)
+                q_u = attn.q_proj(h1_q).view(bsz, m_q, num_q_heads, head_dim)
+                if isinstance(q_norm, nn.Module):
+                    q_u = q_norm(q_u)
+                q_u = q_u.transpose(1, 2)
 
-            k_u = attn.k_proj(h1_kv).view(bsz, m_kv, num_kv_heads, head_dim)
-            if isinstance(k_norm, nn.Module):
-                k_u = k_norm(k_u)
-            k_u = k_u.transpose(1, 2)
+                k_u = attn.k_proj(h1_kv).view(bsz, m_kv, num_kv_heads, head_dim)
+                if isinstance(k_norm, nn.Module):
+                    k_u = k_norm(k_u)
+                k_u = k_u.transpose(1, 2)
 
-            v_u = attn.v_proj(h1_kv).view(bsz, m_kv, num_kv_heads, head_dim).transpose(1, 2)
+                v_u = attn.v_proj(h1_kv).view(bsz, m_kv, num_kv_heads, head_dim).transpose(1, 2)
 
-            if ctx.has_rope:
-                cos_kv = cos_u0 if pos_kv_in_u0 is None else cos_u0.index_select(1, pos_kv_in_u0)
-                sin_kv = sin_u0 if pos_kv_in_u0 is None else sin_u0.index_select(1, pos_kv_in_u0)
-                cos_q = cos_kv if pos_q_in_kv is None else cos_kv.index_select(1, pos_q_in_kv)
-                sin_q = sin_kv if pos_q_in_kv is None else sin_kv.index_select(1, pos_q_in_kv)
-                q_u = _apply_rotary_emb(q_u, cos_q, sin_q)
-                k_u = _apply_rotary_emb(k_u, cos_kv, sin_kv)
+                if ctx.has_rope:
+                    if ctx.online_mode:
+                        cos_kv = cos_saved.index_select(1, pos_kv)
+                        sin_kv = sin_saved.index_select(1, pos_kv)
+                    else:
+                        cos_kv = cos_saved if pos_kv_in_u0 is None else cos_saved.index_select(1, pos_kv_in_u0)
+                        sin_kv = sin_saved if pos_kv_in_u0 is None else sin_saved.index_select(1, pos_kv_in_u0)
+                    cos_q = cos_kv if pos_q_in_kv is None else cos_kv.index_select(1, pos_q_in_kv)
+                    sin_q = sin_kv if pos_q_in_kv is None else sin_kv.index_select(1, pos_q_in_kv)
+                    q_u = _apply_rotary_emb(q_u, cos_q, sin_q)
+                    k_u = _apply_rotary_emb(k_u, cos_kv, sin_kv)
+            return x_u_p2, q_u, k_u, v_u
 
-        # Phase 3: sparse-KV attention backward (no dense O(T^2) attention forward recomputation).
-        with torch.no_grad():
-            attn_dtype = ctx.attn_compute_dtype
-            q_u_c = q_u.detach().to(dtype=attn_dtype).contiguous()
-            k_u_c = k_u.detach().to(dtype=attn_dtype).contiguous()
-            v_u_c = v_u.detach().to(dtype=attn_dtype).contiguous()
-            do_q_c = (
-                do_q.to(dtype=attn_dtype).contiguous()
-                if do_q is not None
-                else torch.zeros_like(o_active, dtype=attn_dtype)
-            )
-
+        def _assemble_kv_all(k_u_c: torch.Tensor, v_u_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if k_all_pre is not None and v_all_pre is not None:
+                if ctx.kv_storage == "resident_fp8" and pos_kv.numel() > 0:
+                    k_all_pre.index_copy_(2, pos_kv, k_u_c)
+                    v_all_pre.index_copy_(2, pos_kv, v_u_c)
+                return k_all_pre, v_all_pre
             k_all = torch.empty((bsz, num_kv_heads, seq_len, head_dim), dtype=attn_dtype, device=device)
             v_all = torch.empty((bsz, num_kv_heads, seq_len, head_dim), dtype=attn_dtype, device=device)
             k_all.index_copy_(2, pos_kv, k_u_c)
             v_all.index_copy_(2, pos_kv, v_u_c)
-
             if pos_inact.numel() > 0:
                 if ctx.kv_storage == "resident_fp8":
                     k_rest = dequantize_kv_fp8(k_inact, k_inact_scale, dtype=attn_dtype)
@@ -862,7 +1236,37 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
                     v_rest = v_inact
                 k_all.index_copy_(2, pos_inact, k_rest)
                 v_all.index_copy_(2, pos_inact, v_rest)
+            return k_all, v_all
 
+        if ctx.recompute_o_active:
+            # Recompute-O order: Phase 2 -> assemble KV -> active-only Flash fwd -> Phase 1 -> Phase 3 -> Phase 4.
+            x_u_p2, q_u, k_u, v_u = _run_phase2()
+            with torch.no_grad():
+                q_u_c = q_u.detach().to(dtype=attn_dtype).contiguous()
+                k_u_c = k_u.detach().to(dtype=attn_dtype).contiguous()
+                v_u_c = v_u.detach().to(dtype=attn_dtype).contiguous()
+                k_all, v_all = _assemble_kv_all(k_u_c, v_u_c)
+                o_active, lse_active = cdwb_flash_fwd_active(
+                    q_u_c, k_all, v_all, pos_q, sm_scale=sm_scale, backend=ctx.backend
+                )
+            dx_q_resid, do_q = _run_phase1(o_active)
+        else:
+            assert o_active is not None and lse_active is not None
+            dx_q_resid, do_q = _run_phase1(o_active)
+            x_u_p2, q_u, k_u, v_u = _run_phase2()
+            with torch.no_grad():
+                q_u_c = q_u.detach().to(dtype=attn_dtype).contiguous()
+                k_u_c = k_u.detach().to(dtype=attn_dtype).contiguous()
+                v_u_c = v_u.detach().to(dtype=attn_dtype).contiguous()
+                k_all, v_all = _assemble_kv_all(k_u_c, v_u_c)
+
+        # Phase 3: sparse-KV attention backward (rectangular dkv for nested cones, zero zero-padding).
+        with torch.no_grad():
+            do_q_c = (
+                do_q.to(dtype=attn_dtype).contiguous()
+                if do_q is not None
+                else torch.zeros_like(o_active, dtype=attn_dtype)
+            )
             dq_q = cdwb_flash_bwd_dq(
                 q_active=q_u_c,
                 k_all=k_all,
@@ -875,7 +1279,7 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
                 backend=ctx.backend,
                 validate_pos=False,
             )
-            del k_all, v_all
+            del k_all, v_all, k_all_pre, v_all_pre
 
             if pos_q_in_kv is None:
                 dk_kv, dv_kv = cdwb_flash_bwd_dkv(
@@ -889,32 +1293,24 @@ class CDWBUCheckpointHFLayerFn(torch.autograd.Function):
                     backend=ctx.backend,
                 )
             else:
-                q_dkv = torch.zeros((bsz, num_q_heads, m_kv, head_dim), dtype=attn_dtype, device=device)
-                o_dkv = torch.zeros((bsz, num_q_heads, m_kv, head_dim), dtype=attn_dtype, device=device)
-                do_dkv = torch.zeros((bsz, num_q_heads, m_kv, head_dim), dtype=attn_dtype, device=device)
-                lse_dkv = torch.full((bsz, num_q_heads, m_kv), 1.0e4, dtype=torch.float32, device=device)
-                q_dkv.index_copy_(2, pos_q_in_kv, q_u_c)
-                o_dkv.index_copy_(2, pos_q_in_kv, o_active)
-                do_dkv.index_copy_(2, pos_q_in_kv, do_q_c)
-                lse_dkv.index_copy_(2, pos_q_in_kv, lse_active)
                 dk_kv, dv_kv = cdwb_flash_bwd_dkv(
-                    q_active=q_dkv,
+                    q_active=q_u_c,
                     k_active=k_u_c,
                     v_active=v_u_c,
-                    o_active=o_dkv,
-                    do_active=do_dkv,
-                    lse_active=lse_dkv,
+                    o_active=o_active,
+                    do_active=do_q_c,
+                    lse_active=lse_active,
                     sm_scale=sm_scale,
                     backend=ctx.backend,
+                    pos_q=pos_q,
+                    pos_kv=pos_kv,
                 )
-                del q_dkv, o_dkv, do_dkv, lse_dkv
 
         # Phase 4: backprop (dq_q, dk_kv, dv_kv) through RoPE + qk_norm + q/k/v_proj + input_layernorm
         with torch.enable_grad(), torch.autocast(
             device_type=ctx.dev_type, enabled=ctx.amp_enabled, dtype=ctx.amp_dtype
         ):
             p2_targets: list[torch.Tensor] = ([x_u_p2] if needs_x else []) + [p for _, p in p2_req]
-            # Filter out non-differentiable projections (e.g., frozen k_proj at layer 0 under Q/V-only LoRA).
             p2_outs: list[torch.Tensor] = []
             p2_gouts: list[torch.Tensor] = []
             for out_t, gout_t in (
@@ -976,9 +1372,27 @@ class CDWBPackedContext:
         u_checkpointing: bool = False,
         record_hidden_grads: bool = False,
         hidden_grad_reduce: Optional[str] = None,
+        fwd_chunk_size: Optional[int] = 8192,
+        recompute_o_active: bool = False,
+        online_select_ratio: Optional[float] = None,
+        online_nested: bool = True,
+        online_depth_power: float = 1.0,
+        online_window_size: int = 32,
     ) -> None:
         n_specs = sum(x is not None for x in (active_mask, pos_u, active_mask_per_layer, pos_u_per_layer))
-        if n_specs != 1:
+        if online_select_ratio is not None:
+            if n_specs != 0:
+                raise ValueError(
+                    "Do not pass `active_mask`/`pos_u`/`active_mask_per_layer`/`pos_u_per_layer` "
+                    "together with `online_select_ratio`."
+                )
+            if pos_s is None:
+                raise ValueError("`online_select_ratio` requires `pos_s` (supervised decision positions).")
+            if not u_checkpointing:
+                raise ValueError("`online_select_ratio` requires `u_checkpointing=True`.")
+            if not (0.0 < float(online_select_ratio) <= 1.0):
+                raise ValueError(f"online_select_ratio must be in (0, 1], got {online_select_ratio}")
+        elif n_specs != 1:
             raise ValueError(
                 "Provide exactly one of `active_mask`, `pos_u`, `active_mask_per_layer`, or `pos_u_per_layer`."
             )
@@ -987,64 +1401,83 @@ class CDWBPackedContext:
                 f"Unknown hidden_grad_reduce={hidden_grad_reduce!r}; expected one of {HIDDEN_GRAD_REDUCTIONS}."
             )
 
-        self._pos_per_layer_cpu: Optional[list[torch.Tensor]] = None
-        if pos_u_per_layer is not None:
-            self._pos_per_layer_cpu = validate_nested_pos_u(pos_u_per_layer)
-            pos = self._pos_per_layer_cpu[0]
-        elif active_mask_per_layer is not None:
-            if isinstance(active_mask_per_layer, torch.Tensor):
-                if active_mask_per_layer.ndim != 2:
-                    raise ValueError(
-                        f"Tensor active_mask_per_layer must be 2D [L, T], got {tuple(active_mask_per_layer.shape)}."
-                    )
-                raw_masks = [
-                    active_mask_per_layer[i].detach().to(dtype=torch.bool)
-                    for i in range(active_mask_per_layer.shape[0])
-                ]
-            else:
-                raw_masks = [m.detach().to(dtype=torch.bool) for m in active_mask_per_layer]
-            raw_pos: list[torch.Tensor] = []
-            for l_idx, m in enumerate(raw_masks):
-                if m.ndim == 2 and m.shape[0] == 1:
-                    m = m.squeeze(0)
-                if m.ndim != 1:
-                    raise ValueError(
-                        f"CDWBPackedContext expects 1D [T] or [1, T] per-layer masks, got {tuple(m.shape)} at layer {l_idx}."
-                    )
-                raw_pos.append(torch.nonzero(m, as_tuple=False).squeeze(-1).to(dtype=torch.long))
-            self._pos_per_layer_cpu = validate_nested_pos_u(raw_pos)
-            pos = self._pos_per_layer_cpu[0]
-        elif pos_u is not None:
-            pos = pos_u.detach().to(dtype=torch.long)
-            if pos.ndim != 1:
-                raise ValueError(f"pos_u must be 1D, got shape {tuple(pos.shape)}")
-            pos = torch.unique(pos, sorted=True)
-        else:
-            assert active_mask is not None
-            mask = active_mask.detach().to(dtype=torch.bool)
-            if mask.ndim == 2 and mask.shape[0] == 1:
-                mask = mask.squeeze(0)
-            if mask.ndim != 1:
-                raise ValueError(
-                    f"CDWBPackedContext expects 1D [T] or [1, T] active_mask, got {tuple(mask.shape)}"
-                )
-            pos = torch.nonzero(mask, as_tuple=False).squeeze(-1).to(dtype=torch.long)
+        self._online_mode: bool = online_select_ratio is not None
+        self._online_select_ratio: Optional[float] = (
+            float(online_select_ratio) if online_select_ratio is not None else None
+        )
+        self._online_nested: bool = bool(online_nested)
+        self._online_depth_power: float = float(online_depth_power)
+        self._online_window_size: int = int(online_window_size)
+        self.fwd_chunk_size: Optional[int] = int(fwd_chunk_size) if (fwd_chunk_size is not None and int(fwd_chunk_size) > 0) else None
+        self.recompute_o_active: bool = bool(recompute_o_active)
 
-        self._pos_s_cpu: Optional[torch.Tensor] = None
-        if pos_s is not None:
+        self._pos_per_layer_cpu: Optional[list[torch.Tensor]] = None
+        if self._online_mode:
+            assert pos_s is not None
             ps = pos_s.detach().to(device="cpu", dtype=torch.long)
             if ps.ndim != 1:
                 raise ValueError(f"pos_s must be 1D, got shape {tuple(ps.shape)}")
             ps = torch.unique(ps, sorted=True)
-            top_u_cpu = (
-                self._pos_per_layer_cpu[-1]
-                if self._pos_per_layer_cpu is not None
-                else pos.to(device="cpu", dtype=torch.long)
-            )
-            if ps.numel() > 0:
-                if top_u_cpu.numel() == 0 or not bool(torch.isin(ps, top_u_cpu).all().item()):
-                    raise ValueError("Top-down nesting violated: pos_s must be a subset of top-layer U_{L-1}.")
-            self._pos_s_cpu = ps
+            self._pos_s_cpu: Optional[torch.Tensor] = ps
+            pos = ps
+        else:
+            if pos_u_per_layer is not None:
+                self._pos_per_layer_cpu = validate_nested_pos_u(pos_u_per_layer)
+                pos = self._pos_per_layer_cpu[0]
+            elif active_mask_per_layer is not None:
+                if isinstance(active_mask_per_layer, torch.Tensor):
+                    if active_mask_per_layer.ndim != 2:
+                        raise ValueError(
+                            f"Tensor active_mask_per_layer must be 2D [L, T], got {tuple(active_mask_per_layer.shape)}."
+                        )
+                    raw_masks = [
+                        active_mask_per_layer[i].detach().to(dtype=torch.bool)
+                        for i in range(active_mask_per_layer.shape[0])
+                    ]
+                else:
+                    raw_masks = [m.detach().to(dtype=torch.bool) for m in active_mask_per_layer]
+                raw_pos: list[torch.Tensor] = []
+                for l_idx, m in enumerate(raw_masks):
+                    if m.ndim == 2 and m.shape[0] == 1:
+                        m = m.squeeze(0)
+                    if m.ndim != 1:
+                        raise ValueError(
+                            f"CDWBPackedContext expects 1D [T] or [1, T] per-layer masks, got {tuple(m.shape)} at layer {l_idx}."
+                        )
+                    raw_pos.append(torch.nonzero(m, as_tuple=False).squeeze(-1).to(dtype=torch.long))
+                self._pos_per_layer_cpu = validate_nested_pos_u(raw_pos)
+                pos = self._pos_per_layer_cpu[0]
+            elif pos_u is not None:
+                pos = pos_u.detach().to(dtype=torch.long)
+                if pos.ndim != 1:
+                    raise ValueError(f"pos_u must be 1D, got shape {tuple(pos.shape)}")
+                pos = torch.unique(pos, sorted=True)
+            else:
+                assert active_mask is not None
+                mask = active_mask.detach().to(dtype=torch.bool)
+                if mask.ndim == 2 and mask.shape[0] == 1:
+                    mask = mask.squeeze(0)
+                if mask.ndim != 1:
+                    raise ValueError(
+                        f"CDWBPackedContext expects 1D [T] or [1, T] active_mask, got {tuple(mask.shape)}"
+                    )
+                pos = torch.nonzero(mask, as_tuple=False).squeeze(-1).to(dtype=torch.long)
+
+            self._pos_s_cpu = None
+            if pos_s is not None:
+                ps = pos_s.detach().to(device="cpu", dtype=torch.long)
+                if ps.ndim != 1:
+                    raise ValueError(f"pos_s must be 1D, got shape {tuple(ps.shape)}")
+                ps = torch.unique(ps, sorted=True)
+                top_u_cpu = (
+                    self._pos_per_layer_cpu[-1]
+                    if self._pos_per_layer_cpu is not None
+                    else pos.to(device="cpu", dtype=torch.long)
+                )
+                if ps.numel() > 0:
+                    if top_u_cpu.numel() == 0 or not bool(torch.isin(ps, top_u_cpu).all().item()):
+                        raise ValueError("Top-down nesting violated: pos_s must be a subset of top-layer U_{L-1}.")
+                self._pos_s_cpu = ps
 
         self.model = model
         self.pos_u = pos
@@ -1059,6 +1492,10 @@ class CDWBPackedContext:
         self.record_hidden_grads = bool(record_hidden_grads)
         self.hidden_grad_reduce = hidden_grad_reduce
         self.hidden_grads: dict[int, torch.Tensor] = {}
+        self.last_active_ratio: Optional[float] = None
+        self.last_cone_masks: Optional[torch.Tensor] = None
+        self.last_active_mask: Optional[torch.Tensor] = None
+        self.last_per_layer_mass: Optional[torch.Tensor] = None
 
         self._saved_forwards: list[tuple[nn.Module, Callable[..., Any]]] = []
         self._saved_attn_impls: list[tuple[Any, Any]] = []
@@ -1082,7 +1519,9 @@ class CDWBPackedContext:
             )
 
         # Validate decoder layer discovery BEFORE mutating any model or thread state.
-        layers = get_decoder_layers(self.model)
+        unwrapped = _unwrap_causal_lm(self.model)
+        backbone, _ = _get_backbone_and_head(self.model)
+        layers = _get_decoder_layers_compat(self.model)
         num_layers = len(layers)
         if self._pos_per_layer_cpu is not None and len(self._pos_per_layer_cpu) != num_layers:
             raise ValueError(
@@ -1135,7 +1574,8 @@ class CDWBPackedContext:
                 owner.config = cloned
 
             _bind_isolated_config(self.model)
-            _bind_isolated_config(getattr(self.model, "model", None))
+            _bind_isolated_config(unwrapped)
+            _bind_isolated_config(backbone)
 
             pos_q_per_layer_cpu: list[torch.Tensor] = []
             if self._pos_per_layer_cpu is not None:
@@ -1155,6 +1595,9 @@ class CDWBPackedContext:
                         pos_q_per_layer_cpu.append(self._pos_cpu)
                 pos_final_cpu = self._pos_s_cpu if self._pos_s_cpu is not None else self._pos_cpu
 
+            online_s_dev = self._pos_s_cpu if self._pos_s_cpu is not None else torch.empty(0, dtype=torch.long)
+            online_s_max_pos = int(online_s_dev[-1].item()) if online_s_dev.numel() > 0 else None
+
             ctx_state: dict[str, Any] = {
                 "pos_u": self.pos_u,
                 "pos_cpu": self._pos_cpu,
@@ -1173,13 +1616,25 @@ class CDWBPackedContext:
                 "kv_storage": self.kv_storage,
                 "backend": self.backend,
                 "prefetcher": self.prefetcher,
+                "fwd_chunk_size": self.fwd_chunk_size,
+                "recompute_o_active": self.recompute_o_active,
+                "online_mode": self._online_mode,
+                "online_select_ratio": self._online_select_ratio,
+                "online_nested": self._online_nested,
+                "online_depth_power": self._online_depth_power,
+                "online_window_size": self._online_window_size,
+                "online_s_dev": online_s_dev,
+                "online_s_max_pos": online_s_max_pos,
+                "online_per_layer_mass": None,
+                "online_finalized": False,
+                "owner_ctx": self,
             }
 
             # Wrap top-level and inner backbone forwards to reject padding/cache/position resets
             # BEFORE HuggingFace mask preparation can discard an unregistered mask backend,
             # and clear per-forward transient caches (`mask_cache`, `rope_u_cache`) on each call.
             seen_entries: set[int] = set()
-            for entry_mod in (self.model, getattr(self.model, "model", None)):
+            for entry_mod in (self.model, unwrapped, backbone):
                 if isinstance(entry_mod, nn.Module) and id(entry_mod) not in seen_entries:
                     seen_entries.add(id(entry_mod))
                     orig_fwd = entry_mod.forward
@@ -1189,6 +1644,9 @@ class CDWBPackedContext:
                             _validate_backbone_call_inputs(orig, args, kwargs)
                             ctx_state["mask_cache"].clear()
                             ctx_state["rope_u_cache"].clear()
+                            if ctx_state["online_mode"]:
+                                ctx_state["online_per_layer_mass"] = None
+                                ctx_state["online_finalized"] = False
                             return orig(*args, **kwargs)
 
                         return _guarded_fwd
@@ -1199,7 +1657,7 @@ class CDWBPackedContext:
                 # Disable HF full-layer gradient checkpointing while U-checkpointing is active
                 # so HF does not wrap and recompute dense O(T^2) attention during backward.
                 seen_gc: set[int] = set()
-                for owner in (self.model, getattr(self.model, "model", None), *layers):
+                for owner in (self.model, unwrapped, backbone, *layers):
                     if owner is not None and id(owner) not in seen_gc and hasattr(owner, "gradient_checkpointing"):
                         seen_gc.add(id(owner))
                         prev_gc = bool(getattr(owner, "gradient_checkpointing"))
@@ -1209,17 +1667,17 @@ class CDWBPackedContext:
 
                 for layer_idx, layer in enumerate(layers):
                     attn = layer.self_attn
-                    head_dim = _infer_head_dim(self.model, attn)
-                    num_q_heads, num_kv_heads = _infer_head_counts(self.model, attn, head_dim)
+                    head_dim = _infer_head_dim(unwrapped, attn)
+                    num_q_heads, num_kv_heads = _infer_head_counts(unwrapped, attn, head_dim)
                     scale = float(getattr(attn, "scaling", 1.0 / math.sqrt(head_dim)))
-                    meta = (head_dim, num_q_heads, num_kv_heads, scale)
+                    meta = (head_dim, num_q_heads, num_kv_heads, scale, layer_idx, num_layers)
                     returns_tuple = _layer_returns_tuple(layer)
 
                     def _make_u_layer_fwd(
                         lyr: nn.Module,
                         attn_mod: nn.Module,
                         lyr_idx: int,
-                        lyr_meta: tuple[int, int, int, float],
+                        lyr_meta: tuple[int, int, int, float, int, int],
                         ret_tuple: bool,
                     ) -> Callable[..., Any]:
                         def _fwd(
@@ -1235,24 +1693,35 @@ class CDWBPackedContext:
                                 )
                             bsz, seq_len, _ = hidden_states.shape
                             _validate_causal_mask_cached(ctx_state, attention_mask, bsz, seq_len)
-                            pos_kv, pos_inact, pos_q, pos_q_in_kv, pos_kv_in_u0, pos_u0 = _get_layer_cone_bundle(
-                                ctx_state, lyr_idx, seq_len, hidden_states.device
-                            )
+                            if ctx_state["online_mode"]:
+                                pos_kv = pos_inact = pos_q = pos_q_in_kv = pos_kv_in_u0 = pos_u0 = None
+                            else:
+                                pos_kv, pos_inact, pos_q, pos_q_in_kv, pos_kv_in_u0, pos_u0 = _get_layer_cone_bundle(
+                                    ctx_state, lyr_idx, seq_len, hidden_states.device
+                                )
                             rope_kwargs = dict(kwargs)
                             if position_ids is not None:
                                 rope_kwargs.setdefault("position_ids", position_ids)
-                            cos_sin = _get_rotary_cos_sin(self.model, attn_mod, hidden_states, rope_kwargs)
-                            if cos_sin is None and hasattr(self.model, "rotary_emb"):
-                                rotary = getattr(self.model, "rotary_emb")
-                                p_ids = rope_kwargs.get("position_ids", None)
-                                if p_ids is None:
-                                    p_ids = torch.arange(seq_len, device=hidden_states.device).unsqueeze(0).expand(bsz, seq_len)
-                                try:
-                                    out_rot = rotary(hidden_states, p_ids)
-                                    if isinstance(out_rot, tuple) and len(out_rot) == 2:
-                                        cos_sin = (out_rot[0], out_rot[1])
-                                except TypeError:
-                                    pass
+                            cos_sin = _get_rotary_cos_sin(unwrapped, attn_mod, hidden_states, rope_kwargs)
+                            if cos_sin is None:
+                                for rot_owner in (backbone, unwrapped, self.model):
+                                    rotary = getattr(rot_owner, "rotary_emb", None)
+                                    if rotary is None:
+                                        continue
+                                    p_ids = rope_kwargs.get("position_ids", None)
+                                    if p_ids is None:
+                                        p_ids = (
+                                            torch.arange(seq_len, device=hidden_states.device)
+                                            .unsqueeze(0)
+                                            .expand(bsz, seq_len)
+                                        )
+                                    try:
+                                        out_rot = rotary(hidden_states, p_ids)
+                                        if isinstance(out_rot, tuple) and len(out_rot) == 2:
+                                            cos_sin = (out_rot[0], out_rot[1])
+                                            break
+                                    except TypeError:
+                                        pass
                             cos, sin = cos_sin if cos_sin is not None else (None, None)
                             params = tuple(lyr.parameters())
                             out = CDWBUCheckpointHFLayerFn.apply(
@@ -1354,6 +1823,23 @@ class CDWBPackedContext:
                                     return _fwd
 
                                 self._patch_forward(proj, _make_lora_fwd(proj, layer_idx, use_q_pos))
+                            elif isinstance(proj, nn.Module):
+                                orig_proj_fwd = proj.forward
+
+                                def _make_generic_proj_fwd(
+                                    m: nn.Module, orig: Callable[..., Any], lyr_idx: int, use_q: bool
+                                ) -> Callable[[torch.Tensor], torch.Tensor]:
+                                    def _fwd(x: torch.Tensor) -> torch.Tensor:
+                                        pos_kv, _, pos_q, _, _, _ = _get_layer_cone_bundle(
+                                            ctx_state, lyr_idx, int(x.shape[1]), x.device
+                                        )
+                                        return cdwb_packed_tokenwise_module(
+                                            m, orig, x, pos_q if use_q else pos_kv, validate_pos=False
+                                        )
+
+                                    return _fwd
+
+                                self._patch_forward(proj, _make_generic_proj_fwd(proj, orig_proj_fwd, layer_idx, use_q_pos))
 
                         for qkn_attr in ("q_norm", "k_norm"):
                             qkn = getattr(attn, qkn_attr, None)
@@ -1393,7 +1879,7 @@ class CDWBPackedContext:
                             return _fwd
 
                         self._patch_forward(mlp, _make_mlp_fwd(mlp, layer_idx))
-                    elif mlp is not None and _is_lora_swiglu_mlp(mlp):
+                    elif mlp is not None and isinstance(mlp, nn.Module):
                         orig_mlp_fwd = mlp.forward
 
                         def _make_lora_mlp_fwd(
@@ -1411,8 +1897,9 @@ class CDWBPackedContext:
 
                         self._patch_forward(mlp, _make_lora_mlp_fwd(mlp, orig_mlp_fwd, layer_idx))
 
-            inner = getattr(self.model, "model", None)
-            final_norm = getattr(inner, "norm", None) if inner is not None else getattr(self.model, "norm", None)
+            final_norm = getattr(backbone, "norm", None)
+            if final_norm is None:
+                final_norm = getattr(unwrapped, "norm", None)
             if final_norm is not None and _is_standard_rmsnorm(final_norm):
                 eps = _get_rmsnorm_eps(final_norm)
 
@@ -1857,17 +2344,14 @@ def harvest_during_scoring_pass(
     if seq_len < 2:
         raise ValueError(f"input_ids must have length >= 2 for next-token scoring, got {seq_len}")
 
-    body = getattr(model, "base_model", None)
-    if body is None or body is model:
-        body = getattr(model, "model", None)
-    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else getattr(model, "lm_head", None)
+    body, head = _get_backbone_and_head(model)
     if body is None or head is None or not hasattr(head, "weight"):
         raise NotImplementedError(
             f"{type(model).__name__}: harvest_during_scoring_pass requires a CausalLM with separate backbone and linear lm_head."
         )
 
     device = input_ids.device
-    layers = get_decoder_layers(model)
+    layers = _get_decoder_layers_compat(model)
     num_layers = len(layers)
     layer_weights = _reverse_depth_weights(num_layers, depth_power, device)
     layer_weights_list = [float(x) for x in layer_weights.detach().cpu().tolist()]
@@ -2129,3 +2613,111 @@ def harvest_during_scoring_pass(
             "total_ms": round((t3 - t0) * 1e3, 3),
         },
     )
+
+
+@torch.no_grad()
+def harvest_anchor_mass_streaming(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    decision_indices: torch.Tensor,
+    *,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Streaming zero-cache 1-hop incoming attention-mass harvester (`0 B` QK cache, 1 backbone
+    pass, skips `lm_head` projection).
+
+    Works identically across Qwen2 / Qwen3 / Llama-3 / Mistral, Full-FT, `cdwb.lora.LoRALinear`,
+    and PEFT LoRA, supporting both contiguous trailing spans and scattered multi-turn `S`.
+    Returns float32 `[L, T]` unweighted per-layer incoming attention mass from `decision_indices`.
+    """
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from cdwb.selection import _reverse_depth_weights
+
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError(
+            f"harvest_anchor_mass_streaming expects input_ids [1, T], got {tuple(input_ids.shape)}"
+        )
+    seq_len = int(input_ids.shape[1])
+    device = input_ids.device
+    body, _ = _get_backbone_and_head(model)
+    layers = _get_decoder_layers_compat(model)
+    num_layers = len(layers)
+
+    raw_s = decision_indices.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+    valid_s = raw_s[(raw_s >= 0) & (raw_s < seq_len)]
+    s_clean_cpu = torch.unique(valid_s, sorted=True)
+    s_max_pos = int(s_clean_cpu[-1].item()) if s_clean_cpu.numel() > 0 else None
+    s_provided = s_clean_cpu.to(device=device, dtype=torch.long)
+
+    per_layer_unweighted = torch.zeros((num_layers, seq_len), dtype=torch.float32, device=device)
+    if s_provided.numel() == 0 or seq_len == 0:
+        return per_layer_unweighted
+
+    layer_weights = _reverse_depth_weights(num_layers, 1.0, device)
+    layer_weights_list = [float(x) for x in layer_weights.detach().cpu().tolist()]
+    per_layer_weighted = torch.zeros((num_layers, seq_len), dtype=torch.float32, device=device)
+    cached_qk: list[Any] = [None] * num_layers
+    qk_cache_bytes_box = [0]
+
+    if _CDWB_SCORING_HARVEST_ATTN_NAME not in ALL_ATTENTION_FUNCTIONS:
+        ALL_ATTENTION_FUNCTIONS[_CDWB_SCORING_HARVEST_ATTN_NAME] = _cdwb_scoring_harvest_attn_forward
+
+    saved_cfgs: list[tuple[Any, Any]] = []
+    pushed_ids: list[int] = []
+    scoring_stacks = _get_scoring_ctx_stacks()
+    shared_mask_cache: dict[tuple[int, int, int, int], tuple[weakref.ref[torch.Tensor], bool]] = {}
+
+    try:
+        orig_body_cfg = getattr(body, "config", None)
+        if orig_body_cfg is not None:
+            body_clone = copy.copy(orig_body_cfg)
+            if getattr(orig_body_cfg, "_attn_implementation", None) not in ("sdpa", "flash_attention_2"):
+                body_clone._attn_implementation = "sdpa"
+            saved_cfgs.append((body, orig_body_cfg))
+            body.config = body_clone
+
+        for l_idx, layer in enumerate(layers):
+            attn = layer.self_attn
+            if getattr(attn, "sliding_window", None) is not None:
+                raise NotImplementedError(
+                    f"Layer {l_idx} uses sliding_window={attn.sliding_window}; not supported."
+                )
+            orig_attn_cfg = getattr(attn, "config", None)
+            if orig_attn_cfg is not None:
+                attn_clone = copy.copy(orig_attn_cfg)
+                attn_clone._attn_implementation = _CDWB_SCORING_HARVEST_ATTN_NAME
+                saved_cfgs.append((attn, orig_attn_cfg))
+                attn.config = attn_clone
+
+            l_state: dict[str, Any] = {
+                "layer_idx": l_idx,
+                "streaming": True,
+                "s_provided": s_provided,
+                "s_max_pos": s_max_pos,
+                "q_offset": 0,
+                "target_cache_dev": device,
+                "backend": backend,
+                "layer_weights": layer_weights,
+                "layer_weights_list": layer_weights_list,
+                "per_layer_unweighted": per_layer_unweighted,
+                "per_layer_weighted": per_layer_weighted,
+                "cached_qk": cached_qk,
+                "qk_cache_bytes": qk_cache_bytes_box,
+                "mask_cache": shared_mask_cache,
+            }
+            aid = id(attn)
+            scoring_stacks.setdefault(aid, []).append(l_state)
+            pushed_ids.append(aid)
+
+        body(input_ids=input_ids, use_cache=False)
+    finally:
+        for aid in reversed(pushed_ids):
+            st = scoring_stacks.get(aid)
+            if st:
+                st.pop()
+                if not st:
+                    scoring_stacks.pop(aid, None)
+        for owner, orig_cfg in reversed(saved_cfgs):
+            owner.config = orig_cfg
+
+    return per_layer_unweighted

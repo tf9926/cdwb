@@ -1,0 +1,157 @@
+{
+  "reference": "dense_full_ckpt",
+  "comparisons": {
+    "dense_compiled_fused_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": -0.0010999473743140697,
+        "ci_low": -0.0014195862765356473,
+        "ci_high": -0.0007803084720924922,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": -0.0008153468370437622,
+        "ci_low": -0.0010818630337849338,
+        "ci_high": -0.0005488306403025905,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": 0.00028283149003982544,
+        "ci_low": -0.00010034128633548114,
+        "ci_high": 0.000666004266415132,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": 0.09375,
+        "ci_low": -0.013021507370027566,
+        "ci_high": 0.21875,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": 0.03125,
+        "ci_low": -0.032484795199903174,
+        "ci_high": 0.09498479519990317,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": 0.0625,
+        "ci_low": -0.026168910642510715,
+        "ci_high": 0.15625,
+        "n_paired": 32
+      }
+    },
+    "cdwb_nested_cached_u_ckpt_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": 9.351968765258789e-05,
+        "ci_low": -0.0004102358890797121,
+        "ci_high": 0.0005972752643848879,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": 7.294001989066601e-05,
+        "ci_low": -0.0005155696378234551,
+        "ci_high": 0.0006614496776047871,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": 2.5993213057518005e-05,
+        "ci_low": -0.0003922325083869813,
+        "ci_high": 0.0004442189345020173,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": -0.03125,
+        "ci_low": -0.09498479519990317,
+        "ci_high": 0.032484795199903174,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      }
+    },
+    "prefix_stopgrad_u_ckpt_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": 0.00013988930732011795,
+        "ci_low": -0.0008153065718773145,
+        "ci_high": 0.0010950851865175505,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": 0.0005563702434301376,
+        "ci_low": -0.00038465248554281795,
+        "ci_high": 0.0014973929724030931,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": 8.621253073215485e-05,
+        "ci_low": -0.0003253895442240813,
+        "ci_high": 0.000497814605688391,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": -0.03125,
+        "ci_low": -0.14282259915112874,
+        "ci_high": 0.08032259915112874,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      }
+    },
+    "tokendrop_global_u_ckpt_vs_dense_full_ckpt": {
+      "delta_assistant_nll": {
+        "mean_diff": -0.00023924559354782104,
+        "ci_low": -0.001284637030635606,
+        "ci_high": 0.0008061458435399639,
+        "n_paired": 32
+      },
+      "delta_edit_turn_nll": {
+        "mean_diff": 0.00023111794143915176,
+        "ci_low": -0.0007716809747464444,
+        "ci_high": 0.001233916857624748,
+        "n_paired": 32
+      },
+      "delta_assistant_tok_acc": {
+        "mean_diff": 4.54094260931015e-05,
+        "ci_low": -0.00044617163010477357,
+        "ci_high": 0.0005369904822909766,
+        "n_paired": 32
+      },
+      "delta_tool_name_exact_match": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      },
+      "delta_file_loc_recall_at_1": {
+        "mean_diff": -0.0625,
+        "ci_low": -0.15625,
+        "ci_high": 0.026168910642510715,
+        "n_paired": 32
+      },
+      "delta_python_ast_valid": {
+        "mean_diff": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0,
+        "n_paired": 32
+      }
+    }
+  }
+}

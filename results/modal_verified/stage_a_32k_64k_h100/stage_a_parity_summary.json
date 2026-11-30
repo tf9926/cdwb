@@ -1,0 +1,14 @@
+{
+  "stage": "stage-a-parity",
+  "gpu": "H100!",
+  "returncode": 0,
+  "wall_sec": 104.85,
+  "test_files": [
+    "tests/test_perf_32k.py",
+    "tests/test_kernels_and_packed_ops.py",
+    "tests/test_hf_patch.py",
+    "tests/test_dropin_api.py",
+    "tests/test_traj_data.py"
+  ],
+  "timestamp_utc": "2026-11-30T00:13:39.183982+00:00"
+}
