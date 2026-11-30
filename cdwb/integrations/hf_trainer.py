@@ -28,7 +28,7 @@ Supports two zero-boilerplate integration styles:
 
 Both paths automatically extract supervised tokens from `labels != -100` (with exact HuggingFace
 causal shift alignment), gracefully fall back to dense on short or high-supervision batches,
-log active-token ratio `rho` and peak VRAM, and export 100% standard dense weights on `save_model`.
+log active-token ratio `rho` and peak VRAM, and preserve the wrapped model's checkpoint format on `save_model`.
 """
 
 from __future__ import annotations
@@ -238,7 +238,7 @@ def wrap_hf_trainer(
     - Enables CDWB on `trainer.model` (if not already enabled).
     - Patches `trainer.compute_loss` to use CDWB supervision extraction, graceful dense fallback,
       and `trainer.log(...)` reporting of `cdwb/active_ratio` (`rho`) and `cdwb/peak_vram_gb`.
-    - Patches `trainer.save_model` (if present) so exports always see the pristine dense model.
+    - Patches `trainer.save_model` (if present) to save using the original forward and checkpoint format.
     - Reversible via `unwrap_hf_trainer(trainer)`.
     """
     if trainer in _TRAINER_HANDLES:

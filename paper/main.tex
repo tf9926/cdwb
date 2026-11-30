@@ -14,6 +14,9 @@
 \usepackage[numbers,sort&compress]{natbib}
 \usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
 
+% Allow long kernel and benchmark identifiers to wrap within the text margins.
+\setlength{\emergencystretch}{3em}
+
 \newtheorem{proposition}{Proposition}
 \newtheorem{remark}{Remark}
 
@@ -40,7 +43,11 @@ Attention-Guided Nested Sparse Backprop for Long-Context Agent Post-Training}
 \maketitle
 
 \begin{abstract}
-Long-context coding and tool-use post-training spans $16\text{K}$--$64\text{K}$ tokens while supervising only $5\%$--$15\%$ of positions $S$, yet standard training caches and backpropagates through all $T$ tokens. We introduce \textbf{Causal Decision-Window Backpropagation (\cdwb{})}, a forward-dense, backward-sparse PyTorch/Triton algorithm that leaves the forward pass unchanged (yielding dense checkpoints) while detaching keys/values outside a top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ built from one-hop attention mass from $S$. This defines a biased gradient estimator with exact inactive-token isolation ($\partial \LCE / \partial h_\ell[U_\ell^c]=0$) and rectangular $|I_\ell| \times |U_\ell|$ attention backward. On an $80\,\mathrm{GB}$ ($79.19\,\mathrm{GiB}$) H100 across three experiments: (1) on synthetic \texttt{Qwen3-8B} $32\text{K}$--$64\text{K}$ fwd+bwd microbenchmarks ($\rho=0.20$), single-pass \cdwb{} achieves \bmath{$2.09\times$--$2.35\times$} Full-FT (without optimizer state) and \bmath{$1.83\times$--$2.08\times$} LoRA speedups over \texttt{torch.compile} + chunked-CE dense using $22.5$--$45.0\,\mathrm{GiB}$ pinned host RAM offload; (2) on $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT, \cdwb{} recovers \bmath{$80.3\%$} of Patch NLL context-path gain (vs.\ $12.4\%$ residual-norm and $15.1\%$ random proxies), with a $+0.0030$ Edit-Line NLL gap and \bmath{$1.18\times$} matched seed-$42$ speedup over $50\%$-ckpt dense; and (3) on \textsc{SWE-smith}, \cdwb{} accelerates $32\text{K}$ Full-FT (\texttt{Qwen3-4B}) by $2.13\times$ and a $4$-update $64\text{K}$ LoRA probe by $1.86\times$, whereas in $32\text{K}$ LoRA stop-grad and \cdwb{} had similar NLL.
+When a model learns from a short patch after reading a long prompt, which context tokens need gradients?
+Causal Decision-Window Backpropagation (\cdwb{}) keeps the forward pass dense and uses attention from supervised positions to select nested sets of context tokens for the backward pass. This gives a biased gradient estimate and lets the model skip backward computation for unselected tokens.
+We evaluated patch prediction on 100 held-out \textsc{SWE-bench} Lite examples with contexts up to 12K tokens. Across three LoRA training seeds, \cdwb{} lowered mean patch negative log-likelihood by 0.0038 nats relative to stopping gradients on all context tokens (paired 95\% interval, 0.0022--0.0053). At a 20\% active-token budget, it recovered 80.3\% of the gap to dense training. Random and residual-norm selection recovered 15.1\% and 12.4\%, respectively.
+In a separate synthetic 64K-token Qwen3-8B benchmark on one H100, a forward and backward pass for full fine-tuning took 6.48 seconds with single-pass \cdwb{} and 15.23 seconds with compiled, fully checkpointed dense training. This measurement excludes optimizer updates and uses 45\,GiB of pinned host memory for \cdwb{}.
+On 32K-token \textsc{SWE-smith} trajectories with LoRA, stopping gradients on all context tokens matched \cdwb{}'s assistant loss to four decimal places and trained faster.
 \end{abstract}
 
 \section{Introduction}
@@ -168,7 +175,7 @@ Because $w_\ell p_\ell(c)$ need not be monotone decreasing in $\ell$ (an anchor 
 
 Proposition~\ref{prop:isolation} ensures that at layer $\ell$, backward activations outside $U_\ell$ carry zero gradient: layer norms, $Q/K/V/O$ projections, RoPE, QK-Norm, and SwiGLU MLPs need only rematerialize and differentiate over the packed active slices $U_\ell$ (and $I_\ell = U_{\ell+1}$ for post-attention projections and MLP). Only the attention backward for $dQ_\ell[I_\ell]$ requires read-only access to the full key/value tensors $(K_\ell, V_\ell)$ across all $T$ positions. \cdwb{} implements this with four systems components (Algorithm~\ref{alg:cdwb}).
 
-\begin{algorithm}[t]
+\begin{algorithm}[!tbp]
 \caption{\cdwb{} Forward \& 4-Phase Packed-$U$ Backward (Online vs.\ Known-Mask Modes)}
 \label{alg:cdwb}
 \begin{algorithmic}[1]
@@ -226,19 +233,27 @@ During $32\text{K}$ Full-FT development on \texttt{Qwen/Qwen3-4B} (peak learning
 
 \cdwb{} provides a reversible high-level wrapper (\texttt{cdwb/api.py}) as well as the direct single-pass streaming context (\texttt{CDWBPackedContext} in \texttt{cdwb/hf\_patch.py}):
 \begin{verbatim}
-# Basic drop-in API (defaults: resident_fp8 + separate selector; optional mask cache)
-model = enable_cdwb(model, CDWBConfig(budget_ratio=0.20, kv_storage="stream_cpu"))
-loss = model(input_ids=input_ids, labels=labels).loss
-loss.backward()
-disable_cdwb(model); model.save_pretrained("./exported-dense-model")
+# Single training step with the drop-in wrapper
+model = enable_cdwb(model, CDWBConfig(budget_ratio=0.20))
+optimizer.zero_grad(set_to_none=True)
+model(input_ids=input_ids, labels=labels).loss.backward()
+optimizer.step()
+disable_cdwb(model)
 
-# Single-pass online harvesting + pinned host streaming (used in Table 1 online rows)
-with CDWBPackedContext(model, pos_s=pos_s, kv_storage="stream_cpu",
+# Alternative single-pass step for a dense or LoRA-adapted decoder
+base = inspect_model_for_cdwb(model).base_lm
+pos_s, targets = extract_supervised_positions(labels=labels)
+optimizer.zero_grad(set_to_none=True)
+with CDWBPackedContext(base, pos_s=pos_s, kv_storage="stream_cpu",
                        u_checkpointing=True, online_select_ratio=0.20):
-    h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
-    loss = cdwb_selective_ce_loss(h, model.lm_head.weight, targets, pos_s, chunk_size=1024)
+    h = base.model(input_ids=input_ids, use_cache=False).last_hidden_state
+    loss = cdwb_selective_ce_loss(h, base.lm_head.weight, targets,
+                                  pos_s, chunk_size=1024)
     loss.backward()
+optimizer.step()
 \end{verbatim}
+Full fine-tuning exports directly with \texttt{save\_pretrained}. For a standalone LoRA checkpoint, first merge the trained adapters into the base weights. With PEFT, save the model returned by \texttt{merge\_and\_unload()}. With native \texttt{cdwb.lora} adapters, add each adapter's scaled weight update to its base projection before removing the adapter wrappers.
+
 All wrapper runtime state is held externally in a \texttt{WeakKeyDictionary} keyed by the model instance, adding zero submodules, parameters, or buffers to \texttt{model.state\_dict()}. Supported architectures (Qwen2, Qwen3 with QK-Norm, Llama-3, Mistral with \texttt{sliding\_window=None} and \texttt{attention\_dropout=0.0}) are validated by \texttt{inspect\_model\_for\_cdwb}, covering Full-FT, native \texttt{cdwb.lora}, and HuggingFace \texttt{peft} LoRA. The wrapper automatically falls back to standard dense execution under \texttt{torch.no\_grad()}, \texttt{model.generate()}, KV-cached decoding, short sequences ($T < \texttt{min\_seq\_len} = 2048$), high supervision ($|S|/T > 0.45$), or padded/multi-batch inputs when configured. Ecosystem integrations include \texttt{wrap\_hf\_trainer} / \texttt{CDWBTrainerMixin} for HuggingFace \texttt{Trainer} and TRL \texttt{SFTTrainer}, and \texttt{CDWBRLHook} / \texttt{cdwb\_policy\_backward\_context} for GRPO/PPO/verl policy backward.
 
 \section{Experiments}
@@ -319,7 +334,7 @@ In standalone scoring-pass benchmarks on \texttt{Qwen/Qwen3-8B} ($\rho=0.20$), f
 \subsection{Real $32\text{K}$--$64\text{K}$ Multi-Turn \textsc{SWE-smith} Agent Trajectory SFT}
 \label{sec:exp_stage_b}
 
-We evaluate real long-context post-training on resolved multi-turn agent trajectories from \texttt{SWE-bench/SWE-smith-trajectories} \citep{yang2025swesmith} (\texttt{split="xml"}), using repository- and instance-disjoint train/eval splits with scattered assistant-only causal-shifted loss masks. Alongside held-out Assistant NLL, Edit-Turn NLL, and Assistant Token Accuracy, we run deterministic greedy generation evaluation on held-out turns measuring tool-name exact match (\texttt{tool\_exact}), file-localization Recall@1 (\texttt{loc@1}), and Python AST validity (\texttt{ast\_valid}). We test three single-seed regimes on an H100 $80\,\mathrm{GB}$ GPU (seed $42$, identical SHA-256 initial weights per regime, $\rho=0.20$ target): (i) a \textbf{$4$-optimizer-step $64\text{K}$ LoRA probe} (\texttt{Qwen3-8B} $r=32$, $16$ train / $16$ eval, $1$ epoch, $\text{grad\_accum}=4$, $4$ updates, $\text{mean } T = 50{,}440$ train / $42{,}178$ eval, $|S|/T = 11.5\%$, \texttt{stream\_cpu}); (ii) $32\text{K}$ Full-FT (\texttt{Qwen3-4B} BF16 + \texttt{\_FP32MasterAdamW}, peak $\text{lr}=2\times 10^{-5}$, $64$ train / $32$ eval, $2$ epochs, $32$ updates, $\text{mean } T = 28{,}101$, $|S|/T = 15.1\%$, \texttt{resident\_fp8}); and (iii) a $32\text{K}$ LoRA $5$-arm comparison (\texttt{Qwen3-8B} $r=32$, $96$ train / $32$ eval, $2$ epochs, $48$ updates, $\text{mean } T = 28{,}265$, $|S|/T = 15.5\%$, \texttt{resident\_fp8}). Results appear in Table~\ref{tab:stage_b} and Figure~\ref{fig:stage_b}.
+We train on resolved multi-turn trajectories from \path{SWE-bench/SWE-smith-trajectories} \citep{yang2025swesmith} (\texttt{split="xml"}), using repository- and instance-disjoint train/eval splits with scattered assistant-only causal-shifted loss masks. Alongside held-out Assistant NLL, Edit-Turn NLL, and Assistant Token Accuracy, we run deterministic greedy generation evaluation on held-out turns measuring tool-name exact match (\texttt{tool\_exact}), file-localization Recall@1 (\texttt{loc@1}), and Python AST validity (\texttt{ast\_valid}). We test three single-seed regimes on an H100 $80\,\mathrm{GB}$ GPU (seed $42$, identical SHA-256 initial weights per regime, $\rho=0.20$ target): (i) a \textbf{$4$-optimizer-step $64\text{K}$ LoRA probe} (\texttt{Qwen3-8B} $r=32$, $16$ train / $16$ eval, $1$ epoch, $\text{grad\_accum}=4$, $4$ updates, $\text{mean } T = 50{,}440$ train / $42{,}178$ eval, $|S|/T = 11.5\%$, \texttt{stream\_cpu}); (ii) $32\text{K}$ Full-FT (\texttt{Qwen3-4B} BF16 + \texttt{\_FP32MasterAdamW}, peak $\text{lr}=2\times 10^{-5}$, $64$ train / $32$ eval, $2$ epochs, $32$ updates, $\text{mean } T = 28{,}101$, $|S|/T = 15.1\%$, \texttt{resident\_fp8}); and (iii) a $32\text{K}$ LoRA $5$-arm comparison (\texttt{Qwen3-8B} $r=32$, $96$ train / $32$ eval, $2$ epochs, $48$ updates, $\text{mean } T = 28{,}265$, $|S|/T = 15.5\%$, \texttt{resident\_fp8}). Results appear in Table~\ref{tab:stage_b} and Figure~\ref{fig:stage_b}.
 
 \begin{figure}[t]
   \centering
@@ -370,7 +385,7 @@ We evaluate real long-context post-training on resolved multi-turn agent traject
 Because this run performs only $4$ optimizer updates ($16$ trajectories, $1$ epoch, $\text{grad\_accum}=4$), it measures early-descent behavior rather than converged fine-tuning quality. Across $n=16$ held-out trajectories, \texttt{prefix\_stopgrad} trails eager \texttt{dense\_full\_ckpt} by $+0.01984$ $[+0.01101, +0.02868]$ Assistant NLL and $+0.01452$ $[+0.00843, +0.02061]$ Edit-Turn NLL, while \cdwb{} ($\rho=0.202$, \texttt{stream\_cpu}) stays within $+0.00034$ $[+0.000004, +0.00068]$ Assistant NLL and $+0.00021$ $[-0.00005, +0.00046]$ Edit-Turn NLL of dense---a $98.3\%$ ($5{,}000$-draw paired trajectory bootstrap $95\%$ CI $[96.0\%, 99.8\%]$, conditional on seed $42$) and $98.6\%$ ($[96.5\%, 100.0\%]$) closure of that early-descent NLL gap---while running \bmath{$1.86\times$} faster ($108.2\,\mathrm{s}$ vs.\ $201.2\,\mathrm{s}$ vs.\ eager dense). Token accuracy is flat across arms ($92.21\% / 92.19\% / 92.26\%$, with stop-gradient slightly highest). On $32$ evaluated greedy generation turns, \cdwb{} matches $9/32$ tool names vs.\ $8/32$ for dense (paired difference $+3.13\,\mathrm{pp}$, $95\%$ CI $[-3.25, +9.50]\,\mathrm{pp}$), $2/32$ exact full actions (with arguments) for both, $0.391$ \texttt{loc@1} for both, and $6/17$ AST-valid edits for both---providing no statistically distinguishable downstream difference over dense. On GPU memory, peak \emph{allocated} VRAM drops from $50.64 \to 23.07\,\mathrm{GiB}$, whereas peak \emph{reserved} VRAM is higher for \cdwb{} ($58.69$ vs.\ $52.36\,\mathrm{GiB}$) due to PyTorch allocator caching across streaming buffers; practitioners provisioning GPUs should budget for both figures.
 
 \paragraph{$32\text{K}$ Full-FT (\texttt{Qwen3-4B}).}
-Under Full-FT ($32$ updates, $|S|/T = 15.1\%$, peak $\text{lr}=2\times 10^{-5}$), \texttt{prefix\_stopgrad} degrades by $+0.00902$ $[+0.00748, +0.01056]$ Assistant NLL and $+0.00732$ $[+0.00542, +0.00920]$ Edit-Turn NLL. Adding $+5.6$ percentage points of total sequence-layer slots ($+37\%$ relative to $|S|$, realized $\rho = 0.207$ under the same $\rho=0.20$ target), \cdwb{} runs \bmath{$2.13\times$} faster than eager dense ($249.2\,\mathrm{s}$ vs.\ $531.0\,\mathrm{s}$; slower than stop-grad's $202.8\,\mathrm{s}$) and recovers $48.8\%$ ($95\%$ bootstrap CI $[37.9\%, 60.2\%]$) of the Assistant NLL gap and $47.3\%$ ($[32.3\%, 59.1\%]$) of the Edit-Turn NLL gap, while remaining significantly worse than dense by $+0.00462$ $[+0.00330, +0.00594]$ Assistant NLL and $+0.00386$ $[+0.00274, +0.00497]$ Edit-Turn NLL. Downstream, \texttt{tool\_exact} equals stop-gradient ($14/32 = 0.438$ vs.\ dense $16/32 = 0.500$), \texttt{loc@1} recovers $1$ example ($0.367$ vs.\ $0.336$ stop-grad and $0.398$ dense), and \texttt{ast\_valid} is $1/16 = 0.062$ for both \cdwb{} and dense ($0/16$ for stop-grad). Under \texttt{resident\_fp8}, \cdwb{} uses more GPU memory than dense ($73.73 / 75.47$ vs.\ $65.42 / 68.13\,\mathrm{GiB}$ allocated/reserved).
+Under Full-FT ($32$ updates, $|S|/T = 15.1\%$, peak $\text{lr}=2\times 10^{-5}$), stopping all context gradients increased assistant NLL by 0.00902 (95\% CI, 0.00748--0.01056) and edit-turn NLL by 0.00732 (0.00542--0.00920) relative to dense training. Adding $+5.6$ percentage points of total sequence-layer slots ($+37\%$ relative to $|S|$, realized $\rho = 0.207$ under the same $\rho=0.20$ target), \cdwb{} runs \bmath{$2.13\times$} faster than eager dense ($249.2\,\mathrm{s}$ vs.\ $531.0\,\mathrm{s}$; slower than stop-grad's $202.8\,\mathrm{s}$) and recovers $48.8\%$ ($95\%$ bootstrap CI $[37.9\%, 60.2\%]$) of the Assistant NLL gap and $47.3\%$ ($[32.3\%, 59.1\%]$) of the Edit-Turn NLL gap, while remaining significantly worse than dense by $+0.00462$ $[+0.00330, +0.00594]$ Assistant NLL and $+0.00386$ $[+0.00274, +0.00497]$ Edit-Turn NLL. Downstream, \texttt{tool\_exact} equals stop-gradient ($14/32 = 0.438$ vs.\ dense $16/32 = 0.500$), \texttt{loc@1} recovers $1$ example ($0.367$ vs.\ $0.336$ stop-grad and $0.398$ dense), and \texttt{ast\_valid} is $1/16 = 0.062$ for both \cdwb{} and dense ($0/16$ for stop-grad). Under \texttt{resident\_fp8}, \cdwb{} uses more GPU memory than dense ($73.73 / 75.47$ vs.\ $65.42 / 68.13\,\mathrm{GiB}$ allocated/reserved).
 
 \paragraph{$32\text{K}$ LoRA: stop-gradient and \cdwb{} had similar Assistant NLL.}
 When LoRA is trained for $48$ updates on $32\text{K}$ transcripts ($|S|/T = 15.5\%$), \texttt{prefix\_stopgrad} does not separate from \texttt{dense\_full\_ckpt} on Assistant NLL ($+0.00014$ $[-0.00082, +0.00110]$). Both \texttt{prefix\_stopgrad} ($404.4\,\mathrm{s}$, $24.91 / 25.87\,\mathrm{GiB}$) and \cdwb{} ($454.1\,\mathrm{s}$, $38.98 / 39.63\,\mathrm{GiB}$) reach $0.2388$ Assistant NLL and identical downstream scores (\texttt{tool\_exact} $0.531$, \texttt{loc@1} $0.406$, \texttt{ast\_valid} $0.000$), so paying extra compute and VRAM for the active cone yields no demonstrated Assistant NLL benefit over stop-gradient in this cell. \cdwb{} runs $2.25\times$ faster than eager \texttt{dense\_full\_ckpt} ($1{,}023.0\,\mathrm{s}$) and $1.76\times$ faster than per-layer \texttt{dense\_compiled\_fused} ($799.9\,\mathrm{s}$). Against our local global residual-norm proxy (\texttt{resnorm\_global}), \texttt{fwd\_bwd\_opt} time is $453.6\,\mathrm{s}$ (\cdwb{}) vs.\ $438.6\,\mathrm{s}$ (\texttt{resnorm\_global}); the proxy's longer total wall time ($724.6\,\mathrm{s}$) is entirely an artifact of its unoptimized $285.5\,\mathrm{s}$ separate norm-collection pass. Notably, the two mathematically equivalent dense arms (\texttt{dense\_compiled\_fused} vs.\ \texttt{dense\_full\_ckpt}) differ by $-0.00110$ $[-0.00142, -0.00078]$ Assistant NLL, illustrating the numerical noise floor of BF16/kernel execution order (Section~\ref{sec:limitations}).
@@ -497,6 +512,9 @@ We highlight four concrete limitations supported by our experiments:
 \label{sec:conclusion}
 
 Causal Decision-Window Backpropagation (\cdwb{}) targets the sparse supervision structure of long-context coding and agent post-training without altering forward semantics or dense checkpoint formats. By combining a top-down nested causal cone driven by one-hop incoming attention mass from $S$ (a biased gradient estimator with exact inactive-token support isolation) with single-pass online harvesting, packed-$U$ checkpointing, pinned host offloading, and rectangular Triton sparse-KV kernels, \cdwb{} delivers $2.09\times$--$2.35\times$ Full-FT (forward+backward without optimizer state) and $1.83\times$--$2.08\times$ LoRA speedups at $32\text{K}$--$64\text{K}$ ($\rho=0.20$) over \texttt{torch.compile} + chunked-CE dense. On $3$-seed $\le 12\text{K}$ \textsc{SWE-bench} Lite SFT, attention-guided selection recovers $80.3\%$ of Patch NLL context-path gain (compared to $12.4\%$ for global residual-norm and $15.1\%$ for random proxies, while leaving a $+0.0030$ Edit-Line NLL gap to dense) at $1.18\times$ matched seed-$42$ speedup over $50\%$-checkpointed dense. Real \textsc{SWE-smith} runs confirm $2.13\times$ speedup on $32\text{K}$ Full-FT and $1.86\times$ on a $4$-update $64\text{K}$ LoRA probe, while delineating regimes such as $32\text{K}$ LoRA where prefix stop-gradient already matches dense Assistant NLL.
+
+\section*{Use of AI tools}
+At the author's request, Google Gemini 4 Neon agents proposed several research directions, including Causal Decision-Window Backpropagation. The author selected this direction and approved the experimental runs. Gemini agents helped develop the attention-based token selector and the nested backward rule, implemented PyTorch and Triton components, designed comparisons, wrote tests, and ran GPU experiments. They also drafted the manuscript and prepared figures from the recorded results. OpenAI Codex and Anthropic Claude Fable 5.2 provided technical critiques of earlier drafts. Codex also checked reported metrics against archived experiment logs, revised the abstract, and tested the LoRA training and export examples. The author takes responsibility for the manuscript and its claims.
 
 \bibliographystyle{plainnat}
 \bibliography{references}

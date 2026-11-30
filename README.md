@@ -29,8 +29,10 @@ loss = model(input_ids=input_ids, labels=labels).loss
 loss.backward()
 optimizer.step()
 
-disable_cdwb(model)  # restores standard HF forward (does not merge LoRA adapters)
+disable_cdwb(model)  # restores the standard Hugging Face forward pass
 ```
+
+For vLLM or SGLang, follow the [dense export examples for full fine-tuning, PEFT, and native LoRA](docs/dropin_api.md#exporting-a-standalone-checkpoint).
 
 The default wrapper runs a separate `no_grad` pass to select tokens and keeps inactive KV in FP8 on GPU. The synthetic 32K and 64K step-time benchmarks use the single-pass streaming context: see [Single-pass training at 32K-64K](docs/dropin_api.md#single-pass-training-at-32k-64k).
 
@@ -40,7 +42,7 @@ All runs below are on one NVIDIA H100 80 GB (79.19 GiB) at rho = 0.20. Raw JSON 
 
 ### Step time
 
-Qwen3-8B in BF16, batch size 1, synthetic inputs with 8% supervised positions, median of 4 timed forward+backward iterations without optimizer steps. Dense uses per-layer `torch.compile`, full activation checkpointing, and chunked cross-entropy over supervised positions only. This is the fastest dense setup that fits at 32K and 64K, since 50%-checkpointed dense OOMs at both lengths. Memory columns show peak allocated GPU memory plus pinned host staging.
+Qwen3-8B in BF16, batch size 1, synthetic inputs with 8% supervised positions, median of 4 timed forward+backward iterations without optimizer steps. Dense uses per-layer `torch.compile`, full activation checkpointing, and chunked cross-entropy over supervised positions only. This was the fastest dense setup tested that fit at 32K and 64K, since 50%-checkpointed dense OOMs at both lengths. Memory columns show peak allocated GPU memory plus pinned host staging.
 
 | Setup | Dense (compiled full ckpt) | CDWB (online `stream_cpu`) | Speedup |
 |---|---|---|---:|

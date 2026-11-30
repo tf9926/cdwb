@@ -2,7 +2,7 @@
 
 Causal Decision-Window Backprop (CDWB) keeps the forward pass 100% dense and restricts backward activation storage and gradient flow to a top-down nested causal cone $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ driven by attention mass from supervised tokens $S$.
 
-Because CDWB adds **no modules, parameters, or buffers** to the model, `model.state_dict()` and `model.save_pretrained()` stay bit-for-bit standard dense checkpoints ready for vLLM or SGLang export.
+CDWB preserves the checkpoint format of the model it wraps. Full fine-tuning produces dense Hugging Face weights. A standalone dense LoRA export includes the learned adapter updates merged into the base weights.
 
 ---
 
@@ -16,14 +16,57 @@ loss = model(input_ids=input_ids, labels=labels).loss
 loss.backward()
 ```
 
-When training finishes (or inside a `with cdwb_context(model, config):` block):
+CDWB automatically bypasses itself during `torch.no_grad()`, `model.generate()`, and KV-cached decoding.
+
+---
+
+## Exporting a standalone checkpoint
+
+After the final optimizer step, choose the block for your training mode. Each block produces a dense `transformers` model. The LoRA examples assume ordinary floating-point decoder projections and finalize the model in place. Save a separate adapter checkpoint first if you plan to resume adapter training.
+
+**Full fine-tuning**
 
 ```python
+from cdwb import disable_cdwb
+
 disable_cdwb(model)
-model.save_pretrained("./exported-dense-model")  # Standard HF weights for vLLM / SGLang
+dense_model = model
 ```
 
-CDWB automatically bypasses itself during `torch.no_grad()`, `model.generate()`, and KV-cached decoding.
+**PEFT LoRA** with one trained, active adapter
+
+```python
+from cdwb import disable_cdwb
+
+disable_cdwb(model)
+dense_model = model.merge_and_unload(safe_merge=True)
+```
+
+**Native LoRA** from `cdwb.lora.attach_lora` with its default projection targets
+
+```python
+import torch
+from cdwb import disable_cdwb
+from cdwb.lora import detach_lora, lora_modules
+
+disable_cdwb(model)
+with torch.no_grad():
+    for _, adapter in lora_modules(model):
+        adapter.base.weight.add_(adapter.delta_weight())
+detach_lora(model)
+dense_model = model
+```
+
+Save the merged or fully fine-tuned model and its tokenizer to a fresh directory. The exported model loads through the standard Transformers API.
+
+```python
+from transformers import AutoModelForCausalLM
+
+export_dir = "./exported-dense-model"
+dense_model.save_pretrained(export_dir)
+tokenizer.save_pretrained(export_dir)
+reloaded = AutoModelForCausalLM.from_pretrained(export_dir, torch_dtype="auto")
+```
 
 ---
 
@@ -103,7 +146,7 @@ Both paths:
 - Extract supervised positions from `labels != -100` (respecting causal shift and `num_items_in_batch` gradient-accumulation normalization).
 - Fall back gracefully to dense on short, padded, multi-batch (`B > 1`), or high-supervision batches.
 - Log `cdwb/active_ratio`, `cdwb/supervision_ratio`, `cdwb/used_cdwb`, `cdwb/fallback_rate`, and `cdwb/peak_vram_gb` via `trainer.log(...)`.
-- Export standard dense checkpoints in `save_model()`.
+- Preserve the trainer's checkpoint format in `save_model()`. For a standalone LoRA export, follow [Exporting a standalone checkpoint](#exporting-a-standalone-checkpoint).
 
 ---
 
@@ -180,9 +223,12 @@ with cdwb_policy_backward_context(policy_model, token_ids, action_mask, config=c
 The default `enable_cdwb` wrapper runs a separate `no_grad` pass to select tokens and keeps inactive KV in `resident_fp8` on GPU. The synthetic 32K and 64K H100 step-time benchmarks use `CDWBPackedContext` directly so token selection happens inside the single training forward pass (`online_select_ratio`) and activations stage asynchronously to pinned host RAM (`kv_storage="stream_cpu"`):
 
 ```python
-from cdwb import extract_supervised_positions
+from cdwb import extract_supervised_positions, inspect_model_for_cdwb
 from cdwb.hf_patch import CDWBPackedContext
 from cdwb.packed_ops import cdwb_selective_ce_loss
+
+# For full fine-tuning or LoRA on decoder projections with a standard LM head.
+base = inspect_model_for_cdwb(model).base_lm
 
 # input_ids, labels: shape [1, T], unpadded. Ignore tokens have label == -100.
 # Returns causal-shifted supervised indices and aligned [1, T] targets.
@@ -190,7 +236,7 @@ supervised_positions, targets = extract_supervised_positions(labels=labels)
 
 optimizer.zero_grad(set_to_none=True)
 with CDWBPackedContext(
-    model,
+    base,
     pos_s=supervised_positions,
     kv_storage="stream_cpu",
     u_checkpointing=True,
@@ -199,9 +245,9 @@ with CDWBPackedContext(
     fwd_chunk_size=8192,
     recompute_o_active=False,  # True cuts 64K pinned host staging from 45 to 27 GiB
 ):
-    h = model.model(input_ids=input_ids, use_cache=False).last_hidden_state
+    h = base.model(input_ids=input_ids, use_cache=False).last_hidden_state
     loss = cdwb_selective_ce_loss(
-        h, model.lm_head.weight, targets, supervised_positions, chunk_size=1024
+        h, base.lm_head.weight, targets, supervised_positions, chunk_size=1024
     )
     loss.backward()
 optimizer.step()

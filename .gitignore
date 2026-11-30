@@ -17,3 +17,11 @@ outputs/
 *.pth
 *.safetensors
 .DS_Store
+
+# LaTeX build artifacts
+paper/cdwb_preprint.pdf
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.out
+paper/*.toc

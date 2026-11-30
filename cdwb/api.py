@@ -1,17 +1,18 @@
 """Drop-in public Python API for Causal Decision-Window Backprop (CDWB).
 
 Provides a 3-line interface for both Full Fine-Tuning and LoRA (native `cdwb.lora` or HuggingFace
-`peft`) across Qwen2, Qwen3, Llama, and Mistral causal language models while keeping the model
-100% standard dense for vLLM / SGLang export (`state_dict` and `save_pretrained()` carry zero
-CDWB wrappers, parameters, or buffers).
+`peft`) across Qwen2, Qwen3, Llama, and Mistral causal language models while preserving the model's
+checkpoint format. Merge trained LoRA adapters before exporting standalone dense weights.
 
-Example::
+Full fine-tuning example::
 
     from cdwb import CDWBConfig, enable_cdwb, disable_cdwb
 
     model = enable_cdwb(model, CDWBConfig(budget_ratio=0.15))
+    optimizer.zero_grad(set_to_none=True)
     out = model(input_ids=input_ids, labels=labels)
     out.loss.backward()
+    optimizer.step()
     disable_cdwb(model)
     model.save_pretrained("./exported-dense-model")
 """
@@ -1052,7 +1053,7 @@ def enable_cdwb(
 
     Zero-artifact guarantee:
       - Adds NO submodules, parameters, or buffers to `model`, so `model.state_dict()` and
-        `model.save_pretrained()` remain 100% standard dense for vLLM / SGLang export.
+        `model.save_pretrained()` retain their original dense or adapter format.
       - Automatically bypasses CDWB during inference (`torch.no_grad()` / `generate()` / KV cache).
       - Automatically falls back to dense on short sequences (`T < min_seq_len`), high-supervision
         batches (`|S|/T > fallback_dense_when_high_supervision`), or unsupported mask/batch shapes
@@ -1318,8 +1319,7 @@ def disable_cdwb(model: nn.Module) -> nn.Module:
     """Disable CDWB on `model`, restoring its exact original `forward` method and returning `model`.
 
     Idempotent: calling `disable_cdwb` on a model that does not have CDWB enabled is a safe no-op.
-    After calling `disable_cdwb(model)`, `model.__dict__`, `model.state_dict()`, and
-    `model.save_pretrained()` are bit-for-bit identical to a standard dense model.
+    Trained parameters and attached adapters retain their values and checkpoint format.
     """
     handle = _resolve_handle(model)
     if handle is None:
