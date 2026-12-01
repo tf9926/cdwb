@@ -36,8 +36,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import warnings
 from contextlib import contextmanager
-from typing import Iterator, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -54,6 +55,7 @@ __all__ = [
     "lora_modules",
     "lora_parameters",
     "lora_state_dict",
+    "merge_and_detach_lora",
     "planned_lora_parameter_count",
     "reset_lora",
     "set_lora_enabled",
@@ -277,6 +279,129 @@ def detach_lora(model: nn.Module) -> int:
                 setattr(parent, attr, child.base)
                 replaced += 1
     return replaced
+
+
+def merge_and_detach_lora(
+    model: nn.Module,
+    *,
+    target_dtype: Optional[torch.dtype] = None,
+    cast_full_model: bool = True,
+    verify_sample_input: Optional[torch.Tensor] = None,
+    warn_bf16_truncation: bool = True,
+) -> dict[str, Any]:
+    """Merge all native `LoRALinear` adapters into their base projections and detach wrappers.
+
+    Important BF16 precision note:
+        Simply upcasting `(base.weight.float() + delta_weight()).to(torch.bfloat16)` still suffers
+        from BF16 half-ULP truncation (~1.2e-4 at weight scale ~0.05) upon downcasting back to BF16.
+        Pass `target_dtype=torch.float16` (8x finer half-ULP) or `torch.float32` to preserve small
+        adapter updates cleanly, or keep adapters unmerged for native serving (e.g. vLLM/SGLang
+        `--enable-lora`). When `target_dtype=None` merges into BF16 weights, this helper reports the
+        fraction of nonzero delta entries truncated to zero and emits a `UserWarning` when
+        `warn_bf16_truncation=True`.
+
+    Args:
+        model: Model with attached `LoRALinear` modules.
+        target_dtype: Optional dtype for the merged base projections (e.g. `torch.float16` or
+            `torch.float32`). If `None`, keeps each base projection's original dtype.
+        verify_sample_input: Optional `input_ids` tensor `[B, T]` used to measure pre-merge vs.
+            post-merge max absolute logit difference (`max_logit_diff`) under `torch.no_grad()`.
+        warn_bf16_truncation: Emit a warning if merging into `torch.bfloat16` rounds away a
+            non-trivial fraction (>5%) of nonzero adapter delta entries.
+
+    Returns:
+        Dictionary with `merged_count`, `target_dtype`, `nonzero_delta_entries`,
+        `truncated_delta_frac`, and (when `verify_sample_input` is given) `max_logit_diff`.
+    """
+    mods = lora_modules(model)
+    if not mods:
+        return {
+            "merged_count": 0,
+            "target_dtype": str(target_dtype) if target_dtype is not None else "unchanged",
+            "nonzero_delta_entries": 0,
+            "truncated_delta_frac": 0.0,
+            "max_logit_diff": None,
+        }
+
+    pre_logits: Optional[torch.Tensor] = None
+    if verify_sample_input is not None:
+        was_training = model.training
+        model.eval()
+        with torch.no_grad():
+            out = model(input_ids=verify_sample_input)
+            pre_logits = (out.logits if hasattr(out, "logits") else out).detach().float()
+        if was_training:
+            model.train()
+
+    total_nonzero = 0
+    total_truncated = 0
+    any_bf16_merge = False
+
+    with torch.no_grad():
+        for _name, adapter in mods:
+            base = adapter.base
+            out_dtype = target_dtype if target_dtype is not None else base.weight.dtype
+            if out_dtype == torch.bfloat16:
+                any_bf16_merge = True
+            base_fp32 = base.weight.detach().float()
+            delta_fp32 = adapter.delta_weight().detach().float()
+            merged_fp32 = base_fp32 + delta_fp32
+            merged_cast = merged_fp32.to(dtype=out_dtype)
+
+            nz_mask = delta_fp32 != 0
+            nz_count = int(nz_mask.sum().item())
+            if nz_count > 0:
+                base_cast = base_fp32.to(dtype=out_dtype)
+                unchanged = (merged_cast == base_cast) & nz_mask
+                total_nonzero += nz_count
+                total_truncated += int(unchanged.sum().item())
+
+            if base.weight.dtype != out_dtype:
+                base.weight = nn.Parameter(merged_cast, requires_grad=base.weight.requires_grad)
+                if base.bias is not None:
+                    base.bias = nn.Parameter(
+                        base.bias.detach().to(dtype=out_dtype),
+                        requires_grad=base.bias.requires_grad,
+                    )
+            else:
+                base.weight.copy_(merged_cast)
+
+    merged_count = detach_lora(model)
+    if target_dtype is not None and cast_full_model:
+        model.to(dtype=target_dtype)
+    truncated_frac = float(total_truncated) / float(total_nonzero) if total_nonzero > 0 else 0.0
+
+    if warn_bf16_truncation and any_bf16_merge and truncated_frac > 0.05:
+        warnings.warn(
+            f"merge_and_detach_lora merged into torch.bfloat16 and {100.0 * truncated_frac:.1f}% "
+            f"of nonzero adapter delta entries rounded away under BF16 half-ULP truncation. "
+            "Consider passing target_dtype=torch.float16 or torch.float32, or serving unmerged LoRA.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    max_logit_diff: Optional[float] = None
+    if verify_sample_input is not None and pre_logits is not None:
+        was_training = model.training
+        model.eval()
+        with torch.no_grad():
+            if target_dtype is not None:
+                # Ensure all model parameters match if caller cast only adapted projections? Keep safe cast.
+                out_post = model(input_ids=verify_sample_input)
+            else:
+                out_post = model(input_ids=verify_sample_input)
+            post_logits = (out_post.logits if hasattr(out_post, "logits") else out_post).detach().float()
+            max_logit_diff = float((post_logits - pre_logits).abs().max().item())
+        if was_training:
+            model.train()
+
+    return {
+        "merged_count": merged_count,
+        "target_dtype": str(target_dtype) if target_dtype is not None else "unchanged",
+        "nonzero_delta_entries": total_nonzero,
+        "truncated_delta_frac": truncated_frac,
+        "max_logit_diff": max_logit_diff,
+    }
 
 
 def lora_modules(model: nn.Module) -> list[tuple[str, LoRALinear]]:

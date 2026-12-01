@@ -24,6 +24,13 @@ SWEEP_PATH = (
     / "Qwen_Qwen3-8B_fullft_multiturn"
     / "scaling_sweep.json"
 )
+OFFLOAD_PATH = (
+    REPO_ROOT
+    / "results"
+    / "modal_verified"
+    / "stage_a_32k_64k_h100"
+    / "dense_cpu_offload_fullft_h100.json"
+)
 OUT_PATH = REPO_ROOT / "paper" / "figures" / "scaling_32k_64k_fullft_h100.png"
 
 
@@ -34,6 +41,7 @@ def mb_dec_to_gib(mb_dec: float) -> float:
 
 def main() -> None:
     data = json.loads(SWEEP_PATH.read_text())
+    offload_data = json.loads(OFFLOAD_PATH.read_text())
     seq_lens = [16384, 32768, 65536]
     x = np.arange(len(seq_lens))
     x_labels = ["16K\n(16,384)", "32K\n(32,768)", "64K\n(65,536)"]
@@ -42,6 +50,13 @@ def main() -> None:
     b_full_comp = [data["baselines"][str(T)]["dense_full_ckpt_compiled"] for T in seq_lens]
     b_full_eager = [data["baselines"][str(T)]["dense_full_ckpt"] for T in seq_lens]
     b_p50_comp = [data["baselines"][str(T)]["dense_partial_ckpt_50_compiled"] for T in seq_lens]
+    b_off75 = [offload_data["baselines"][str(T)]["dense_partial_ckpt_75_cpu_offload_compiled"] for T in seq_lens]
+    b_off0 = [offload_data["baselines"][str(T)]["dense_nockpt_cpu_offload_compiled"] for T in seq_lens]
+
+    sp_off75 = [b_full_comp[i]["step_median_ms"] / b_off75[i]["step_median_ms"] for i in range(len(seq_lens))]
+    sp_off0 = [b_full_comp[i]["step_median_ms"] / b_off0[i]["step_median_ms"] for i in range(len(seq_lens))]
+    v_off75 = [mb_dec_to_gib(b["peak_cuda_mb"]) for b in b_off75]
+    v_off0 = [mb_dec_to_gib(b["peak_cuda_mb"]) for b in b_off0]
 
     # Index cells by (T, rho)
     cells = {(c["seq_len"], c["rho"]): c["results"] for c in data["cells"]}
@@ -131,6 +146,14 @@ def main() -> None:
         [0], [p50_16k_vs_full], color=c_oom, marker="P", s=58, zorder=6,
         label="dense_partial_ckpt_50_compiled (16K only)",
     )
+    ax1.plot(
+        x, sp_off75, color="#8c564b", marker="x", linewidth=1.6, markersize=6.0,
+        linestyle="--", label="Dense + CPU offload 75% ckpt (93 GiB host)", zorder=3,
+    )
+    ax1.plot(
+        x, sp_off0, color="#7f7f7f", marker="+", linewidth=1.5, markersize=6.5,
+        linestyle=":", label="Dense + CPU offload 0% ckpt (306 GiB host)", zorder=3,
+    )
 
     # Clean value labels on key curves
     for i, val in enumerate(sp_online_02):
@@ -160,15 +183,24 @@ def main() -> None:
         zorder=7,
     )
 
+    ax1.text(
+        x[2] + 0.06, sp_off75[2], f"{sp_off75[2]:.2f}×", ha="left", va="center",
+        fontsize=7.6, color="#6d3f35",
+    )
+    ax1.text(
+        x[2] + 0.06, sp_off0[2], f"{sp_off0[2]:.2f}×", ha="left", va="center",
+        fontsize=7.6, color="#555555",
+    )
+
     ax1.set_xticks(x)
     ax1.set_xticklabels(x_labels)
     ax1.set_xlabel("Sequence Length T (tokens)")
     ax1.set_ylabel("Fwd+Bwd Speedup vs. dense_full_ckpt_compiled (×)")
-    ax1.set_ylim(0.85, 3.80)
-    ax1.set_xlim(-0.22, 2.38)
+    ax1.set_ylim(0.18, 4.30)
+    ax1.set_xlim(-0.22, 2.40)
     ax1.grid(axis="y", linestyle="-", alpha=0.22, zorder=0)
     ax1.set_title("(a) Forward+Backward Speedup (No Optimizer State)", fontweight="bold", pad=10)
-    ax1.legend(loc="upper left", ncol=1, frameon=True, framealpha=0.95, edgecolor="#dddddd", fontsize=7.3)
+    ax1.legend(loc="upper left", ncol=1, frameon=True, framealpha=0.95, edgecolor="#dddddd", fontsize=6.7)
 
     # ------------------------------------------------------------------
     # Panel (b): Peak Allocated GPU VRAM in exact binary GiB (rho=0.20)
@@ -191,6 +223,14 @@ def main() -> None:
     ax2.plot(
         x, v_full_comp, color=c_dense, marker="s", linewidth=2.1, markersize=6.0,
         label="dense_full_ckpt_compiled", zorder=4,
+    )
+    ax2.plot(
+        x, v_off75, color="#8c564b", marker="x", linewidth=1.5, markersize=5.8,
+        linestyle="--", label="Dense + CPU offload 75% (93 GiB host)", zorder=3,
+    )
+    ax2.plot(
+        x, v_off0, color="#7f7f7f", marker="+", linewidth=1.4, markersize=6.2,
+        linestyle=":", label="Dense + CPU offload 0% (306 GiB host)", zorder=3,
     )
     ax2.scatter(
         [0], [v_p50_16k], color="#8e44ad", marker="P", s=65, zorder=5,
@@ -237,8 +277,8 @@ def main() -> None:
     ax2.annotate(
         f"Pinned host offload (32K / 64K):\n• Online: {host_online_02[1]:.1f} / {host_online_02[2]:.1f} GiB\n• recomp_o: {host_recomp_02[1]:.1f} / {host_recomp_02[2]:.1f} GiB",
         xy=(2.0, v_online_02[2]),
-        xytext=(1.12, 57.5),
-        fontsize=7.2,
+        xytext=(1.22, 58.0),
+        fontsize=7.0,
         color="#005a42",
         bbox=dict(boxstyle="round,pad=0.25", fc="#eaf7f2", ec="#009e73", lw=0.8),
         arrowprops=dict(arrowstyle="->", color="#009e73", lw=0.95, connectionstyle="arc3,rad=0.14"),
@@ -249,11 +289,11 @@ def main() -> None:
     ax2.set_xticklabels(x_labels)
     ax2.set_xlabel("Sequence Length T (tokens)")
     ax2.set_ylabel("Peak Allocated GPU VRAM (binary GiB)")
-    ax2.set_ylim(24.0, 86.5)
-    ax2.set_xlim(-0.26, 2.30)
+    ax2.set_ylim(24.0, 88.5)
+    ax2.set_xlim(-0.26, 2.34)
     ax2.grid(axis="y", linestyle="-", alpha=0.22, zorder=0)
     ax2.set_title(r"(b) Peak Allocated GPU VRAM ($\rho=0.20$, Binary GiB)", fontweight="bold", pad=10)
-    ax2.legend(loc="center left", bbox_to_anchor=(0.14, 0.62), frameon=True, framealpha=0.94, edgecolor="#dddddd", fontsize=7.2)
+    ax2.legend(loc="center left", bbox_to_anchor=(0.15, 0.56), frameon=True, framealpha=0.95, edgecolor="#dddddd", fontsize=6.4)
 
     fig.suptitle(
         "Synthetic Full-FT Forward+Backward Scaling on NVIDIA H100 80 GB (Qwen/Qwen3-8B, BF16, |S|/T = 8%)",

@@ -191,7 +191,9 @@ def _make_multiturn_labels(input_ids: torch.Tensor, spans: list[tuple[int, int]]
 
 def test_cdwb_config_defaults_and_validation() -> None:
     cfg = CDWBConfig()
-    assert cfg.budget_ratio == pytest.approx(0.15)
+    assert cfg.budget_ratio == pytest.approx(0.20)
+    assert cfg.selector == "attention"
+    assert cfg.online_select is False
     assert cfg.nested is True
     assert cfg.cached_activations is True
     assert cfg.ckpt_active is True
@@ -211,6 +213,10 @@ def test_cdwb_config_defaults_and_validation() -> None:
         CDWBConfig(kv_storage="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="backend"):
         CDWBConfig(backend="invalid")
+    with pytest.raises(ValueError, match="selector"):
+        CDWBConfig(selector="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="online_select"):
+        CDWBConfig(online_select=True, ckpt_active=False)
 
 
 @pytest.mark.parametrize("arch", ["qwen3", "llama3", "qwen2", "mistral"])

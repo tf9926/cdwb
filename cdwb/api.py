@@ -41,7 +41,14 @@ from cdwb.hooks import CDWBContext, _infer_head_counts, _infer_head_dim, get_dec
 from cdwb.kernels.sparse_flash_bwd import KVStorageMode
 from cdwb.lora import LoRALinear
 from cdwb.packed_ops import cdwb_selective_ce_loss
-from cdwb.selection import _reverse_depth_weights, build_nested_causal_cone, select_active_set
+from cdwb.selection import (
+    _reverse_depth_weights,
+    build_nested_causal_cone,
+    select_active_set,
+    select_head_tail_window_mask,
+    select_local_window_mask,
+    select_stopgrad_mask,
+)
 
 __all__ = [
     "CDWBConfig",
@@ -49,6 +56,7 @@ __all__ = [
     "CDWBRuntimeStats",
     "CDWBStepSpec",
     "CDWBStepStats",
+    "SelectorMode",
     "cdwb_context",
     "cdwb_step_context",
     "clear_cdwb_mask_cache",
@@ -65,6 +73,7 @@ __all__ = [
 ]
 
 AdapterMode = Literal["full_ft", "cdwb_lora", "peft_lora", "frozen"]
+SelectorMode = Literal["attention", "head_tail", "local", "stopgrad"]
 _SUPPORTED_ARCH_HINT = "Qwen2, Qwen3, Llama, or Mistral decoder-only CausalLM"
 
 
@@ -104,9 +113,15 @@ class CDWBConfig:
             if False, raise `ValueError`.
         fwd_chunk_size: Optional token chunk size forwarded to `CDWBPackedContext` when supported
             (caps 32K-64K forward peak VRAM).
+        selector: Token selection strategy: `"attention"` (default, 1-hop incoming attention mass
+            from `S`), `"head_tail"` (zero-pass 50/50 prompt head + recency tail window),
+            `"local"` (zero-pass recency tail window), or `"stopgrad"` (`U = S` prefix stop-grad).
+        online_select: If True (with `selector="attention"` and `ckpt_active=True`), harvest 1-hop
+            attention mass inside the single training forward pass (`online_select_ratio`) instead
+            of running a separate two-pass selection forward.
     """
 
-    budget_ratio: float = 0.15
+    budget_ratio: float = 0.20
     nested: bool = True
     cached_activations: bool = True
     ckpt_active: bool = True
@@ -125,6 +140,8 @@ class CDWBConfig:
     fallback_on_padded: bool = True
     fallback_on_multi_batch: bool = True
     fwd_chunk_size: Optional[int] = None
+    selector: SelectorMode = "attention"
+    online_select: bool = False
 
     def __post_init__(self) -> None:
         if not (0.0 < float(self.budget_ratio) <= 1.0):
@@ -142,6 +159,12 @@ class CDWBConfig:
             )
         if self.backend not in ("auto", "triton", "ref"):
             raise ValueError(f"Unknown backend={self.backend!r}; expected 'auto', 'triton', or 'ref'.")
+        if self.selector not in ("attention", "head_tail", "local", "stopgrad"):
+            raise ValueError(
+                f"Unknown selector={self.selector!r}; expected 'attention', 'head_tail', 'local', or 'stopgrad'."
+            )
+        if self.online_select and not self.ckpt_active:
+            raise ValueError("online_select=True requires ckpt_active=True.")
         if int(self.window_size) < 0:
             raise ValueError(f"window_size must be non-negative, got {self.window_size!r}.")
         if int(self.num_hops) < 1:
@@ -773,6 +796,20 @@ def select_cdwb_active_masks(
     base_lm, _ = _unwrap_model(model)
     seq_len = int(input_ids.shape[1])
     device = input_ids.device
+
+    if config.selector == "stopgrad":
+        mask = select_stopgrad_mask(seq_len, pos_s, device=device)
+        rho = float(mask.float().mean().item()) if seq_len > 0 else 0.0
+        return mask, rho
+    if config.selector == "local":
+        mask = select_local_window_mask(seq_len, pos_s, target_ratio=config.budget_ratio, device=device)
+        rho = float(mask.float().mean().item()) if seq_len > 0 else 0.0
+        return mask, rho
+    if config.selector == "head_tail":
+        mask = select_head_tail_window_mask(seq_len, pos_s, target_ratio=config.budget_ratio, device=device)
+        rho = float(mask.float().mean().item()) if seq_len > 0 else 0.0
+        return mask, rho
+
     num_layers = len(get_decoder_layers(base_lm))
 
     if config.nested:
@@ -909,6 +946,7 @@ def _make_mask_cache_key(
     h.update(pos_s.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes())
     return (
         int(input_ids.shape[1]),
+        str(config.selector),
         float(config.budget_ratio),
         bool(config.nested),
         int(config.window_size),
@@ -960,12 +998,26 @@ def _build_packed_context(
         "backend": config.backend,
         "u_checkpointing": use_u_ckpt,
     }
-    # Forward-compatible support for optional CDWBPackedContext kwargs (e.g. fwd_chunk_size, recompute_o_active).
+    # Forward-compatible support for optional CDWBPackedContext kwargs (e.g. fwd_chunk_size, recompute_o_active, online_select_ratio).
     sig_params = inspect.signature(CDWBPackedContext.__init__).parameters
     if config.fwd_chunk_size is not None and "fwd_chunk_size" in sig_params:
         ctx_kwargs["fwd_chunk_size"] = int(config.fwd_chunk_size)
     if use_u_ckpt and (not config.cached_activations) and "recompute_o_active" in sig_params:
         ctx_kwargs["recompute_o_active"] = True
+    if (
+        config.online_select
+        and config.selector == "attention"
+        and active_mask is None
+        and active_mask_per_layer is None
+        and "online_select_ratio" in sig_params
+    ):
+        ctx_kwargs["online_select_ratio"] = float(config.budget_ratio)
+        if "online_nested" in sig_params:
+            ctx_kwargs["online_nested"] = bool(config.nested)
+        if "online_depth_power" in sig_params:
+            ctx_kwargs["online_depth_power"] = float(config.depth_power)
+        if "online_window_size" in sig_params:
+            ctx_kwargs["online_window_size"] = int(config.window_size)
 
     return CDWBPackedContext(base_lm, **ctx_kwargs)
 
@@ -1222,15 +1274,18 @@ def enable_cdwb(
                     active_mask = m_dev
                 rho = float(m_dev.float().mean().item())
             else:
-                selected, rho = select_cdwb_active_masks(target_mod, input_ids, pos_s, cfg)
-                if selected.ndim == 2:
-                    active_mask_per_layer = selected
+                if cfg.online_select and cfg.selector == "attention":
+                    rho = float(max(sup_ratio, min(1.0, cfg.budget_ratio)))
                 else:
-                    active_mask = selected
-                if cache_key is not None and cfg.max_mask_cache_entries > 0:
-                    handle.mask_cache[cache_key] = selected.detach().to(device="cpu", dtype=torch.bool)
-                    while len(handle.mask_cache) > cfg.max_mask_cache_entries:
-                        handle.mask_cache.popitem(last=False)
+                    selected, rho = select_cdwb_active_masks(target_mod, input_ids, pos_s, cfg)
+                    if selected.ndim == 2:
+                        active_mask_per_layer = selected
+                    else:
+                        active_mask = selected
+                    if cache_key is not None and cfg.max_mask_cache_entries > 0:
+                        handle.mask_cache[cache_key] = selected.detach().to(device="cpu", dtype=torch.bool)
+                        while len(handle.mask_cache) > cfg.max_mask_cache_entries:
+                            handle.mask_cache.popitem(last=False)
 
         selection_ms = (time.perf_counter() - t0) * 1e3
 

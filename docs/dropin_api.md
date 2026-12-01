@@ -11,7 +11,7 @@ CDWB preserves the checkpoint format of the model it wraps. Full fine-tuning pro
 ```python
 from cdwb import CDWBConfig, enable_cdwb, disable_cdwb
 
-model = enable_cdwb(model, CDWBConfig(budget_ratio=0.15))
+model = enable_cdwb(model, CDWBConfig(budget_ratio=0.20))
 loss = model(input_ids=input_ids, labels=labels).loss
 loss.backward()
 ```
@@ -24,7 +24,9 @@ CDWB automatically bypasses itself during `torch.no_grad()`, `model.generate()`,
 
 After the final optimizer step, choose the block for your training mode. Each block produces a dense `transformers` model. The LoRA examples assume ordinary floating-point decoder projections and finalize the model in place. Save a separate adapter checkpoint first if you plan to resume adapter training.
 
-**Full fine-tuning**
+> **BF16 LoRA merge precision caveat:** When training FP32 LoRA adapters on a BF16 base model, merging directly into BF16 base weights (even via `(base.float() + delta).to(bfloat16)`) can round away small updates below BF16's half-ULP (~1.2e-4 at weight scale ~0.05). For zero merge loss, either serve adapters unmerged natively (`vllm serve ... --enable-lora` / SGLang `--enable-lora`), export merged weights in `torch.float16` (8x finer half-ULP) or `torch.float32`, or run an adapter-vs-merged logit parity check via `merge_and_detach_lora(..., verify_sample_input=sample_ids)`.
+
+**Full fine-tuning** *(note: BF16 Full-FT requires FP32 master weights such as `_FP32MasterAdamW`)*
 
 ```python
 from cdwb import disable_cdwb
@@ -39,6 +41,7 @@ dense_model = model
 from cdwb import disable_cdwb
 
 disable_cdwb(model)
+# Prefer unmerged adapter serving (--enable-lora) or FP16/FP32 merge if BF16 deltas are small.
 dense_model = model.merge_and_unload(safe_merge=True)
 ```
 
@@ -47,13 +50,14 @@ dense_model = model.merge_and_unload(safe_merge=True)
 ```python
 import torch
 from cdwb import disable_cdwb
-from cdwb.lora import detach_lora, lora_modules
+from cdwb.lora import merge_and_detach_lora
 
 disable_cdwb(model)
-with torch.no_grad():
-    for _, adapter in lora_modules(model):
-        adapter.base.weight.add_(adapter.delta_weight())
-detach_lora(model)
+report = merge_and_detach_lora(
+    model,
+    target_dtype=torch.float16,       # or torch.float32; None keeps base dtype & warns on BF16 truncation
+    verify_sample_input=sample_ids,   # optional: returns max_logit_diff
+)
 dense_model = model
 ```
 
@@ -94,7 +98,9 @@ with cdwb_context(model, CDWBConfig(budget_ratio=0.15, cache_masks=True)):
 
 | Knob | Default | Behavior |
 |---|---:|---|
-| `budget_ratio` | `0.15` | Target mean active-token fraction $\rho = \frac{1}{L}\sum_\ell |U_\ell|/T$. |
+| `budget_ratio` | `0.20` | Target mean active-token fraction $\rho = \frac{1}{L}\sum_\ell |U_\ell|/T$. |
+| `selector` | `"attention"` | Selection strategy: `"attention"` (1-hop attention mass), `"head_tail"` (zero-pass 50/50 head+tail window), `"local"` (zero-pass recency window), or `"stopgrad"` (`U = S`). |
+| `online_select` | `False` | When `True` (with `selector="attention"` and `ckpt_active=True`), harvests 1-hop attention mass in a single forward pass (`online_select_ratio`) instead of two-pass selection. |
 | `nested` | `True` | Allocates top-down nested causal cones $S \subseteq U_{L-1} \subseteq \dots \subseteq U_0$ (`build_nested_causal_cone`). |
 | `cached_activations` | `True` | Caches active attention outputs (`o[U_q]`, `lse[U_q]`) or packed-`U` op activations; never recomputes dense $O(T^2)$ attention. |
 | `ckpt_active` | `True` | Layer-level U-checkpointing (`u_checkpointing=True`): saves only `[B, |U_l|, D]` inputs and recomputes active-token projections/MLP in backward. Replaces HF full-layer gradient checkpointing. |

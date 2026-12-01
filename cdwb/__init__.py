@@ -7,6 +7,7 @@ from cdwb.api import (
     CDWBRuntimeStats,
     CDWBStepSpec,
     CDWBStepStats,
+    SelectorMode,
     cdwb_context,
     cdwb_step_context,
     clear_cdwb_mask_cache,
@@ -58,6 +59,7 @@ from cdwb.kernels import (
     cdwb_harvest_anchors,
     cdwb_sparse_kv_attention,
 )
+from cdwb.lora import merge_and_detach_lora
 from cdwb.metrics import (
     compute_adjoint_weighted_leak,
     compute_grad_fidelity,
@@ -74,6 +76,9 @@ from cdwb.selection import (
     build_nested_causal_cone,
     select_active_set,
     select_decision_tokens,
+    select_head_tail_window_mask,
+    select_local_window_mask,
+    select_stopgrad_mask,
 )
 
 __all__ = [
@@ -91,6 +96,7 @@ __all__ = [
     "CDWBStepStats",
     "CDWBTrainerMixin",
     "RolloutHarvestBundle",
+    "SelectorMode",
     "TRITON_AVAILABLE",
     "align_action_mask",
     "build_nested_causal_cone",
@@ -125,11 +131,15 @@ __all__ = [
     "inspect_model_for_cdwb",
     "integrations",
     "is_cdwb_enabled",
+    "merge_and_detach_lora",
     "score_rollout_and_harvest_mask",
     "select_active_set",
     "select_active_set_fast",
     "select_cdwb_active_masks",
     "select_decision_tokens",
+    "select_head_tail_window_mask",
+    "select_local_window_mask",
+    "select_stopgrad_mask",
     "synthetic_bench",
     "track_saved_activation_bytes",
     "unwrap_hf_trainer",

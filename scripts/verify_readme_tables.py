@@ -237,6 +237,8 @@ def verify_swebench_sft() -> None:
     arms_3s = [
         "dense_full_ckpt",
         "cdwb_nested_cached_u_ckpt",
+        "head_tail_window_u_ckpt",
+        "local_window_u_ckpt",
         "tokendrop_global_u_ckpt",
         "random_u_u_ckpt",
         "prefix_stopgrad_u_ckpt",
@@ -258,7 +260,7 @@ def verify_swebench_sft() -> None:
         for a in arms_3s:
             assert sdata[s][a]["initial_signature"] == sig_s, f"seed {s} {a} initial_signature mismatch"
 
-    print("\n3-seed pinned-H100 replication (seeds 42, 43, 44; fixed data_seed=42; 15/15 H100 80GB):")
+    print("\n3-seed pinned-H100 replication (seeds 42, 43, 44; fixed data_seed=42; 21/21 H100 80GB):")
     print("| Arm | Patch NLL (mean +/- sd) | Edit NLL (mean +/- sd) | Patch Acc | Edit Acc | Wall (min) | Peak GiB |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for a in arms_3s:
@@ -277,13 +279,18 @@ def verify_swebench_sft() -> None:
     def _pr_avg(arm: str, metric: str) -> list[float]:
         return [float(np.mean([sdata[s][arm]["post_eval"]["records"][i][metric] for s in seeds])) for i in range(100)]
 
-    print("3-seed PR-averaged paired 95% CIs (n=100 independent PRs):")
+    print("3-seed PR-averaged paired 95% CIs (n=100 independent PRs, conditional on training seeds):")
     for a, b in (
         ("cdwb_nested_cached_u_ckpt", "dense_full_ckpt"),
+        ("cdwb_nested_cached_u_ckpt", "head_tail_window_u_ckpt"),
+        ("cdwb_nested_cached_u_ckpt", "local_window_u_ckpt"),
         ("cdwb_nested_cached_u_ckpt", "tokendrop_global_u_ckpt"),
         ("cdwb_nested_cached_u_ckpt", "random_u_u_ckpt"),
         ("cdwb_nested_cached_u_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("head_tail_window_u_ckpt", "dense_full_ckpt"),
         ("dense_full_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("head_tail_window_u_ckpt", "prefix_stopgrad_u_ckpt"),
+        ("local_window_u_ckpt", "prefix_stopgrad_u_ckpt"),
         ("tokendrop_global_u_ckpt", "prefix_stopgrad_u_ckpt"),
         ("random_u_u_ckpt", "prefix_stopgrad_u_ckpt"),
     ):
@@ -297,9 +304,39 @@ def verify_swebench_sft() -> None:
             f"Patch Acc {100*pa_ci.estimate:+.3f}pp [{100*pa_ci.lo:+.3f}, {100*pa_ci.hi:+.3f}]"
         )
     ctx_tot = float(np.mean([sdata[s]["dense_full_ckpt"]["post_eval"]["mean_patch_nll"] - sdata[s]["prefix_stopgrad_u_ckpt"]["post_eval"]["mean_patch_nll"] for s in seeds]))
-    for a in ("cdwb_nested_cached_u_ckpt", "tokendrop_global_u_ckpt", "random_u_u_ckpt"):
+    for a in (
+        "cdwb_nested_cached_u_ckpt",
+        "head_tail_window_u_ckpt",
+        "local_window_u_ckpt",
+        "tokendrop_global_u_ckpt",
+        "random_u_u_ckpt",
+    ):
         g = float(np.mean([sdata[s][a]["post_eval"]["mean_patch_nll"] - sdata[s]["prefix_stopgrad_u_ckpt"]["post_eval"]["mean_patch_nll"] for s in seeds]))
         print(f"  context-path recovery `{a}`: {g:+.4f} / {ctx_tot:+.4f} ({100.0 * g / ctx_tot:.1f}%)")
+
+    # Length & supervision-sparsity stratification (3-seed PR averages)
+    r0 = sdata[42]["dense_full_ckpt"]["post_eval"]["records"]
+    lens = np.asarray([int(r["seq_len"]) for r in r0])
+    fracs = np.asarray([float(r["n_patch_tokens"]) / float(r["seq_len"]) for r in r0])
+    pr_d = np.asarray(_pr_avg("dense_full_ckpt", "patch_nll"))
+    pr_sg = np.asarray(_pr_avg("prefix_stopgrad_u_ckpt", "patch_nll"))
+    pr_c = np.asarray(_pr_avg("cdwb_nested_cached_u_ckpt", "patch_nll"))
+    pr_ht = np.asarray(_pr_avg("head_tail_window_u_ckpt", "patch_nll"))
+    print("3-seed length & supervision-sparsity stratification:")
+    for label, mask in (
+        ("T<=8192", lens <= 8192),
+        ("T>8192", lens > 8192),
+        ("T>=10000", lens >= 10000),
+        ("|S|/T>=3%", fracs >= 0.03),
+        ("|S|/T<3%", fracs < 0.03),
+    ):
+        gap = float((pr_sg[mask] - pr_d[mask]).mean())
+        c_rec = 100.0 * float((pr_sg[mask] - pr_c[mask]).mean()) / gap
+        ht_rec = 100.0 * float((pr_sg[mask] - pr_ht[mask]).mean()) / gap
+        print(
+            f"  - {label:9s} (n={int(mask.sum()):2d}): dense-stopgrad={-gap:+.5f} | "
+            f"CDWB rec={c_rec:5.1f}% | head_tail rec={ht_rec:5.1f}% | CDWB-head_tail={float((pr_c[mask]-pr_ht[mask]).mean()):+.5f}"
+        )
 
 
 def verify_systems_and_fusion() -> None:
@@ -420,10 +457,115 @@ def verify_fidelity() -> None:
     )
 
 
+def verify_stage_a_64k_and_cpu_offload() -> None:
+    mb_to_gib = 1024.0 ** 3 / 1e6
+    print("\n## 4. Stage A: H100 Parity, 16K-64K Compiled Scaling & 18-Cell Dense CPU Offload (`stage_a_32k_64k_h100/`)")
+    parity = _load_json("stage_a_32k_64k_h100/stage_a_parity_summary.json")
+    assert parity["returncode"] == 0, f"Stage A parity failed: {parity}"
+    print(f"- H100 CUDA/Triton parity suite: returncode={parity['returncode']}, wall={parity['wall_sec']:.2f}s")
+
+    for label, sweep_rel, offload_rel in (
+        (
+            "Full-FT (fwd+bwd, no optimizer state)",
+            "stage_a_32k_64k_h100/Qwen_Qwen3-8B_fullft_multiturn/scaling_sweep.json",
+            "stage_a_32k_64k_h100/dense_cpu_offload_fullft_h100.json",
+        ),
+        (
+            "LoRA r=32 (fwd+bwd)",
+            "stage_a_32k_64k_h100/Qwen_Qwen3-8B_lora_r32_multiturn/scaling_sweep.json",
+            "stage_a_32k_64k_h100/dense_cpu_offload_lora_r32_h100.json",
+        ),
+    ):
+        sw = _load_json(sweep_rel)
+        off = _load_json(offload_rel)
+        assert sw["environment"]["gpu_name"] == "NVIDIA H100 80GB HBM3"
+        assert off["environment"]["gpu_name"] == "NVIDIA H100 80GB HBM3"
+        cells = {(int(c["seq_len"]), round(float(c["rho"]), 2)): c["results"] for c in sw["cells"]}
+        print(f"\n### {label}")
+        print("| T | dense_full_comp (ms / GiB) | offload 75% / 50% / 0% (ms) | CDWB online rho=0.20 (ms / spd / GiB / host GiB) | recomp_o (ms / host GiB) |")
+        print("|---:|---:|---|---:|---:|")
+        for T in (16384, 32768, 65536):
+            b = sw["baselines"][str(T)]
+            ob = off["baselines"][str(T)]
+            assert b["dense_nockpt"].get("status") == "OOM"
+            if T >= 32768:
+                assert b["dense_partial_ckpt_50_compiled"].get("status") == "OOM"
+            df = b["dense_full_ckpt_compiled"]
+            best_dense_ms = b["dense_partial_ckpt_50_compiled"]["step_median_ms"] if T == 16384 else df["step_median_ms"]
+            o75 = ob["dense_partial_ckpt_75_cpu_offload_compiled"]["step_median_ms"]
+            o50 = ob["dense_partial_ckpt_50_cpu_offload_compiled"]["step_median_ms"]
+            o0 = ob["dense_nockpt_cpu_offload_compiled"]["step_median_ms"]
+            # Assert dense CPU offload is strictly slower than GPU full-ckpt at every length & ckpt level
+            assert o75 > df["step_median_ms"] and o50 > df["step_median_ms"] and o0 > df["step_median_ms"], (
+                f"Expected dense CPU offload slower than dense_full_ckpt_compiled at T={T}"
+            )
+            on = cells[(T, 0.20)]["cdwb_online_nested_u_ckpt_stream"]
+            ro = cells[(T, 0.20)]["cdwb_online_nested_u_ckpt_stream_recomp_o"]
+            print(
+                f"| {T} | {df['step_median_ms']:.1f} / {df['peak_cuda_mb']/mb_to_gib:.2f} | "
+                f"{o75:.1f} / {o50:.1f} / {o0:.1f} | "
+                f"{on['step_median_ms']:.1f} / {best_dense_ms/on['step_median_ms']:.2f}x / "
+                f"{on['peak_cuda_mb']/mb_to_gib:.2f} / {on['saved_cpu_offload_mb']/mb_to_gib:.2f} | "
+                f"{ro['step_median_ms']:.1f} / {ro['saved_cpu_offload_mb']/mb_to_gib:.2f} |"
+            )
+
+
+def verify_stage_b_swe_smith() -> None:
+    print("\n## 5. Stage B: Real 32K-64K SWE-smith Agent Trajectory SFT (`stage_b_agent_traj_h100/`)")
+    regimes = [
+        (
+            "64K LoRA 4-step probe (Qwen3-8B, stream_cpu)",
+            "stage_b_agent_traj_h100/Qwen_Qwen3-8B_lora_r32_64k_swe-smith_n16_ep1_rho0.2_s42",
+            ["dense_full_ckpt", "cdwb_nested_cached_u_ckpt", "prefix_stopgrad_u_ckpt"],
+        ),
+        (
+            "32K Full-FT (Qwen3-4B, _FP32MasterAdamW, resident_fp8)",
+            "stage_b_agent_traj_h100/Qwen_Qwen3-4B_fullft_32k_swe-smith_n64_ep2_rho0.2_s42",
+            ["dense_full_ckpt", "cdwb_nested_cached_u_ckpt", "prefix_stopgrad_u_ckpt"],
+        ),
+        (
+            "32K LoRA 5-arm (Qwen3-8B, resident_fp8)",
+            "stage_b_agent_traj_h100/Qwen_Qwen3-8B_lora_r32_32k_swe-smith_n96_ep2_rho0.2_s42",
+            [
+                "dense_full_ckpt",
+                "dense_compiled_fused",
+                "cdwb_nested_cached_u_ckpt",
+                "tokendrop_global_u_ckpt",
+                "prefix_stopgrad_u_ckpt",
+            ],
+        ),
+    ]
+    for title, rel_dir, arms in regimes:
+        pre = _load_json(f"{rel_dir}/pre_eval.json")
+        ref_sig = pre["initial_signature"]
+        print(f"\n### {title}")
+        print("| Arm | Asst NLL | Edit NLL | Asst Acc | tool_exact | loc@1 | Wall (s) | Alloc / Res (GiB) |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for a in arms:
+            arm_doc = _load_json(f"{rel_dir}/agent_traj_arm_{a}.json")
+            ev_doc = _load_json(f"{rel_dir}/agent_traj_eval_{a}.json")
+            assert arm_doc["complete"] is True, f"{rel_dir}/{a} incomplete"
+            assert arm_doc["environment"]["cuda_device_name"] == "NVIDIA H100 80GB HBM3"
+            assert arm_doc["initial_signature"] == ref_sig, f"{rel_dir}/{a} initial_signature mismatch"
+            if a not in ("dense_full_ckpt", "dense_compiled_fused"):
+                assert arm_doc["max_inactive_hidden_grad"] == 0.0, f"{rel_dir}/{a} non-zero leakage"
+            ts = arm_doc["train_stats"]
+            ne = ev_doc["nll_eval"]
+            ge = ev_doc["generation_eval"]
+            print(
+                f"| `{a}` | {ne['mean_assistant_nll']:.4f} | {ne['mean_edit_turn_nll']:.4f} | "
+                f"{100.0*ne['mean_assistant_tok_acc']:.2f}% | {ge['tool_name_exact_match_rate']:.3f} | "
+                f"{ge['file_loc_recall_at_1']:.3f} | {ts['total_train_wall_sec']:.1f} | "
+                f"{ts['peak_cuda_alloc_mb']/1024.0:.2f} / {ts['peak_cuda_reserved_mb']/1024.0:.2f} |"
+            )
+
+
 def main() -> int:
     verify_swebench_sft()
     verify_systems_and_fusion()
     verify_fidelity()
+    verify_stage_a_64k_and_cpu_offload()
+    verify_stage_b_swe_smith()
     print("\n[verify_readme_tables] ALL VERIFIED ARTIFACTS PASSED INTEGRITY CHECKS.")
     return 0
 

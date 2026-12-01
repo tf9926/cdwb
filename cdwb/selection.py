@@ -866,3 +866,95 @@ def build_nested_causal_cone(
     layer_idx = torch.arange(num_layers, device=device).unsqueeze(1)  # [L, 1]
     masks[:, cand_idx] = layer_idx < end_layer.unsqueeze(0)
     return masks
+
+
+def select_stopgrad_mask(
+    seq_len: int,
+    pos_s: torch.Tensor,
+    *,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Prefix stop-gradient active mask `U = S` (zero extra context tokens, zero selection pass)."""
+    target_dev = device if device is not None else pos_s.device
+    s_raw = pos_s.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+    s_cpu = torch.unique(s_raw[(s_raw >= 0) & (s_raw < seq_len)], sorted=True)
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    mask[s_cpu] = True
+    return mask.to(device=target_dev)
+
+
+def select_local_window_mask(
+    seq_len: int,
+    pos_s: torch.Tensor,
+    *,
+    target_ratio: float,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Deterministic causal recency/local-window active mask `U >= S` with `|U| = round(target_ratio * T)`.
+
+    Keeps all supervised positions `S` plus the most recent causal non-`S` context positions
+    (`t <= max(S)`) immediately preceding the supervised region (zero selection pass).
+    """
+    target_dev = device if device is not None else pos_s.device
+    s_raw = pos_s.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+    s_cpu = torch.unique(s_raw[(s_raw >= 0) & (s_raw < seq_len)], sorted=True)
+    target_budget = max(int(s_cpu.numel()), min(seq_len, int(round(float(target_ratio) * seq_len))))
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    mask[s_cpu] = True
+
+    eligible = torch.ones(seq_len, dtype=torch.bool)
+    eligible[s_cpu] = False
+    if s_cpu.numel() > 0:
+        max_s = int(s_cpu[-1].item())
+        if max_s + 1 < seq_len:
+            eligible[max_s + 1 :] = False
+
+    cand = eligible.nonzero(as_tuple=False).reshape(-1)
+    rem_budget = max(0, target_budget - int(s_cpu.numel()))
+    if rem_budget > 0 and cand.numel() > 0:
+        k_pick = min(rem_budget, int(cand.numel()))
+        mask[cand[-k_pick:]] = True
+    return mask.to(device=target_dev)
+
+
+def select_head_tail_window_mask(
+    seq_len: int,
+    pos_s: torch.Tensor,
+    *,
+    target_ratio: float,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Deterministic 50/50 head+tail causal window active mask `U >= S` with `|U| = round(target_ratio * T)`.
+
+    Keeps all supervised positions `S` plus an even split of the earliest causal context positions
+    (prompt head / problem statement) and most recent causal context positions (recency tail),
+    with zero attention-harvesting pass.
+    """
+    target_dev = device if device is not None else pos_s.device
+    s_raw = pos_s.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+    s_cpu = torch.unique(s_raw[(s_raw >= 0) & (s_raw < seq_len)], sorted=True)
+    target_budget = max(int(s_cpu.numel()), min(seq_len, int(round(float(target_ratio) * seq_len))))
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    mask[s_cpu] = True
+
+    eligible = torch.ones(seq_len, dtype=torch.bool)
+    eligible[s_cpu] = False
+    if s_cpu.numel() > 0:
+        max_s = int(s_cpu[-1].item())
+        if max_s + 1 < seq_len:
+            eligible[max_s + 1 :] = False
+
+    cand = eligible.nonzero(as_tuple=False).reshape(-1)
+    rem_budget = max(0, target_budget - int(s_cpu.numel()))
+    n_cand = int(cand.numel())
+    if rem_budget > 0 and n_cand > 0:
+        if rem_budget >= n_cand:
+            mask[cand] = True
+        else:
+            k_head = rem_budget // 2
+            k_tail = rem_budget - k_head
+            if k_head > 0:
+                mask[cand[:k_head]] = True
+            if k_tail > 0:
+                mask[cand[-k_tail:]] = True
+    return mask.to(device=target_dev)
