@@ -96,6 +96,8 @@ ALL_HF_MODES: tuple[str, ...] = (
     "dense_partial_ckpt_50_compiled",
     "dense_nockpt_compiled",
     *DENSE_CPU_OFFLOAD_MODES,
+    "prefix_stopgrad_u_ckpt_stream",
+    "prefix_stopgrad_u_ckpt_fp8",
 )
 
 
@@ -504,11 +506,26 @@ def benchmark_hf_mode(
                 "cdwb_nested_u_ckpt_stream_recomp_o": ("stream_cpu", True, True, True, False),
                 "cdwb_online_nested_u_ckpt_stream": ("stream_cpu", True, True, False, True),
                 "cdwb_online_nested_u_ckpt_stream_recomp_o": ("stream_cpu", True, True, True, True),
+                "prefix_stopgrad_u_ckpt_stream": ("stream_cpu", True, False, False, False),
+                "prefix_stopgrad_u_ckpt_fp8": ("resident_fp8", True, False, False, False),
             }
             if mode_name not in mode_cfg:
                 raise ValueError(f"Unknown mode_name={mode_name!r}")
             kv_storage, u_ckpt, is_nested, recomp_o, is_online = mode_cfg[mode_name]
-            if is_online:
+            if mode_name.startswith("prefix_stopgrad_"):
+                sg_mask = torch.zeros(int(input_ids.shape[1]), dtype=torch.bool, device=device)
+                sg_mask[pos_s] = True
+                ctx_mgr = CDWBPackedContext(
+                    model,
+                    sg_mask,
+                    pos_s=pos_s,
+                    kv_storage=kv_storage,  # type: ignore[arg-type]
+                    backend=backend,
+                    u_checkpointing=u_ckpt,
+                    fwd_chunk_size=fwd_chunk_size,
+                    recompute_o_active=recomp_o,
+                )
+            elif is_online:
                 ctx_mgr = CDWBPackedContext(
                     model,
                     pos_s=pos_s,

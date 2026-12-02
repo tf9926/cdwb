@@ -46,5 +46,6 @@ where = ["."]
 include = ["cdwb*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"
