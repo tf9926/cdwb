@@ -469,6 +469,45 @@ if _HAS_TRITON:
         tl.store(dq_ptrs, dq_acc.to(dQ_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_d[None, :])
 
 
+def _select_triton_launch_config(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+    *,
+    kernel: str = "dq",
+    cc_override: Optional[tuple[int, int]] = None,
+) -> tuple[int, int, int, int, str]:
+    """Select architecture-aware `(block_m, block_n, num_warps, num_stages, input_precision)`.
+
+    On Hopper+ (SM90+, 228 KB SMEM), `BLOCK_N=128, num_stages=3` fits cleanly in shared memory
+    for `head_dim <= 128` BF16/FP16 kernels. On Ampere/Ada (SM80/SM89, 100-164 KB SMEM),
+    3-stage `128x128` K+V pipelines exceed SMEM/register budgets and spill heavily, so we cap
+    `BLOCK_N=64, num_stages=2`. For BF16/FP16 inputs, avoid `"ieee"` (which is intended for FP32
+    and can degrade Tensor Core lowering on older Triton/SM80 toolchains).
+    """
+    is_low_prec = dtype in (torch.float16, torch.bfloat16)
+    if cc_override is not None:
+        major = int(cc_override[0])
+    elif device.type == "cuda" and torch.cuda.is_available():
+        major = int(torch.cuda.get_device_capability(device)[0])
+    else:
+        major = 9
+
+    is_hopper_plus = major >= 9
+    block_m = 64
+    num_warps = 4
+    input_precision = "tf32" if is_low_prec else "ieee"
+
+    if kernel == "dkv":
+        block_n = 64
+        num_stages = 3 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 2
+    else:
+        block_n = 128 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 64
+        num_stages = 3 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 2
+
+    return block_m, block_n, num_warps, num_stages, input_precision
+
+
 def cdwb_flash_bwd_dq(
     q_active: torch.Tensor,
     k_all: torch.Tensor,
@@ -516,12 +555,10 @@ def cdwb_flash_bwd_dq(
     pos_c = pos_u.to(device=q_active.device, dtype=torch.int32).contiguous()
     dq_out = torch.empty_like(q_c)
 
-    block_m = 64
-    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
-    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
+    block_m, block_n, num_warps, num_stages, input_precision = _select_triton_launch_config(
+        q_c.device, q_c.dtype, head_dim, kernel="dq"
+    )
     block_d = max(16, triton.next_power_of_2(head_dim))
-    num_warps = 4
-    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
     grid = (triton.cdiv(m_u, block_m), bsz * h_q)
 
     _cdwb_flash_bwd_dq_kernel[grid](
@@ -562,7 +599,7 @@ def cdwb_flash_bwd_dq(
         h_q // h_kv,
         scale,
         scale * _LOG2E,
-        INPUT_PRECISION="ieee",
+        INPUT_PRECISION=input_precision,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
@@ -1020,12 +1057,10 @@ def cdwb_flash_bwd_dkv(
     dk_out = torch.empty_like(k_c)
     dv_out = torch.empty_like(v_c)
 
-    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
-    block_m = 64
-    block_n = 64
+    block_m, block_n, num_warps, num_stages, input_precision = _select_triton_launch_config(
+        q_c.device, q_c.dtype, head_dim, kernel="dkv"
+    )
     block_d = max(16, triton.next_power_of_2(head_dim))
-    num_warps = 4
-    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
     grid = (triton.cdiv(m_kv, block_n), bsz * h_kv)
 
     if pos_q is None:
@@ -1070,7 +1105,7 @@ def cdwb_flash_bwd_dkv(
             GROUP_SIZE=h_q // h_kv,
             sm_scale=scale,
             sm_scale_log2=scale * _LOG2E,
-            INPUT_PRECISION="ieee",
+            INPUT_PRECISION=input_precision,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_D=block_d,
@@ -1131,7 +1166,7 @@ def cdwb_flash_bwd_dkv(
             GROUP_SIZE=h_q // h_kv,
             sm_scale=scale,
             sm_scale_log2=scale * _LOG2E,
-            INPUT_PRECISION="ieee",
+            INPUT_PRECISION=input_precision,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_D=block_d,
@@ -1372,12 +1407,10 @@ def cdwb_flash_fwd_active(
     o_out = torch.empty_like(q_c)
     lse_out = torch.empty((bsz, h_q, m_q), dtype=torch.float32, device=q_active.device)
 
-    is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
-    block_m = 64
-    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
+    block_m, block_n, num_warps, num_stages, input_precision = _select_triton_launch_config(
+        q_c.device, q_c.dtype, head_dim, kernel="fwd_active"
+    )
     block_d = max(16, triton.next_power_of_2(head_dim))
-    num_warps = 4
-    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
     grid = (triton.cdiv(m_q, block_m), bsz * h_q)
 
     _cdwb_flash_fwd_active_kernel[grid](
@@ -1411,7 +1444,7 @@ def cdwb_flash_fwd_active(
         h_q,
         h_q // h_kv,
         scale * _LOG2E,
-        INPUT_PRECISION="ieee",
+        INPUT_PRECISION=input_precision,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,

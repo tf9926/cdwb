@@ -133,12 +133,17 @@ def compute_causal_lse(
         k_c = k_all.contiguous()
         q_pos_i32 = query_pos.to(device=q_sub.device, dtype=torch.int32).contiguous()
         lse_out = torch.empty((bsz, h_q, m_q), dtype=torch.float32, device=q_sub.device)
-        tri_bm = 64
         is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
-        tri_bn = 128 if (is_low_prec and head_dim <= 128) else 64
+        is_hopper_plus = (
+            int(torch.cuda.get_device_capability(q_c.device)[0]) >= 9
+            if (q_c.device.type == "cuda" and torch.cuda.is_available())
+            else True
+        )
+        tri_bm = 64
+        tri_bn = 128 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 64
         tri_bd = max(16, triton.next_power_of_2(head_dim))
         num_warps = 4
-        num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
+        num_stages = 3 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 2
         grid = (triton.cdiv(m_q, tri_bm), bsz * h_q)
         _cdwb_causal_lse_kernel[grid](
             q_c,
@@ -625,13 +630,18 @@ def cdwb_harvest_anchors(
     if n_limit <= 0:
         return out
 
-    block_m = 64
     is_low_prec = q_c.dtype in (torch.float16, torch.bfloat16)
-    block_n = 128 if (is_low_prec and head_dim <= 128) else 64
+    is_hopper_plus = (
+        int(torch.cuda.get_device_capability(q_c.device)[0]) >= 9
+        if (q_c.device.type == "cuda" and torch.cuda.is_available())
+        else True
+    )
+    block_m = 64
+    block_n = 128 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 64
     block_d = max(16, triton.next_power_of_2(head_dim))
     num_warps = 4
-    num_stages = 3 if (is_low_prec and head_dim <= 128) else 2
-    input_precision = "ieee"
+    num_stages = 3 if (is_hopper_plus and is_low_prec and head_dim <= 128) else 2
+    input_precision = "tf32" if is_low_prec else "ieee"
     grid = (triton.cdiv(n_limit, block_n), bsz * h_kv)
     log2e = 1.4426950408889634
 

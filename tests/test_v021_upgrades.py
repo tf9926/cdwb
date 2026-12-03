@@ -160,3 +160,24 @@ def test_merge_and_detach_lora_warns_on_bf16_truncation_and_preserves_fp32() -> 
     assert rep_fp32["max_logit_diff"] is not None
     assert rep_fp32["max_logit_diff"] < 1e-2
     assert len(lora_modules(model_fp32_out)) == 0
+
+
+def test_triton_launch_config_avoids_sm80_smem_spill_and_bf16_ieee() -> None:
+    from cdwb.kernels.sparse_flash_bwd import _select_triton_launch_config
+
+    dev = torch.device("cpu")
+    # Hopper (SM90): keeps fast 128x64 3-stage BF16 pipeline without "ieee"
+    bm, bn, nw, ns, prec = _select_triton_launch_config(dev, torch.bfloat16, 128, kernel="dq", cc_override=(9, 0))
+    assert (bm, bn, nw, ns, prec) == (64, 128, 4, 3, "tf32")
+
+    # Ampere (SM80): caps BLOCK_N=64 and num_stages=2 to avoid 164 KB SMEM / register spill
+    bm, bn, nw, ns, prec = _select_triton_launch_config(dev, torch.bfloat16, 128, kernel="dq", cc_override=(8, 0))
+    assert (bm, bn, nw, ns, prec) == (64, 64, 4, 2, "tf32")
+
+    # dkv on SM80 also caps num_stages=2
+    bm, bn, nw, ns, prec = _select_triton_launch_config(dev, torch.bfloat16, 128, kernel="dkv", cc_override=(8, 0))
+    assert (bm, bn, nw, ns, prec) == (64, 64, 4, 2, "tf32")
+
+    # FP32 retains "ieee" exactness
+    bm, bn, nw, ns, prec = _select_triton_launch_config(dev, torch.float32, 128, kernel="dq", cc_override=(9, 0))
+    assert (bm, bn, nw, ns, prec) == (64, 64, 4, 2, "ieee")
